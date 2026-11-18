@@ -1,5 +1,5 @@
 import cocotb
-from axi_test_bridge.cocotb_bridge import COCOTB_Bridge
+from garageworks.bridge.cocotb_bridge import COCOTB_Bridge
 import random
 
 def binsearch(data, key):

@@ -20,8 +20,9 @@ lazy val root = (project in file("."))
   .settings(
     name := "xskernel-chisel",
 
+    resolvers += "central-snapshots" at "https://central.sonatype.com/repository/maven-snapshots/",
+
     Compile / unmanagedSourceDirectories ++= Seq(
-      baseDirectory.value / "chisel-axi-utils" / "src" / "main" / "scala",
       baseDirectory.value / "rial-tmpfix" / "src" / "main" / "scala",
       baseDirectory.value / "berkeley-hardfloat" / "hardfloat" / "src" / "main" / "scala"
     ),
@@ -35,6 +36,7 @@ lazy val root = (project in file("."))
       "org.scala-lang" % "scala-compiler" % "2.13.16",
       "org.scala-lang.modules" %% "scala-parallel-collections" % "1.0.4",
       //
+      "io.github.hwspec" %% "garageworks" % "0.4.0-SNAPSHOT",
       "org.chipsalliance" %% "chisel" % chiselVersion,
       "org.scalatest" %% "scalatest" % scalatestVersion % "test",
     ),

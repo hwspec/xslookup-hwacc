@@ -4,10 +4,10 @@
 
 SIM ?= verilator
 TOPLEVEL_LANG ?= verilog
-TOPNAME=user_accel_bd_wrapper
+TOPNAME=wrapper
 HWMODULENAME=XSAXI
 SRCDIR = $(abspath ../generated/$(HWMODULENAME))
-VERILOG_SOURCES += $(SRCDIR)/user_accel_bd_wrapper.v $(SRCDIR)/*.sv
+VERILOG_SOURCES += $(SRCDIR)/wrapper.v $(SRCDIR)/*.sv
 VERILOG_SOURCES += $(SRCDIR)/verification/*.sv
 
 WAVES = 1
@@ -16,7 +16,7 @@ EXTRA_ARGS += +define+RANDOMIZE_REG_INIT +define+RANDOMIZE_MEM_INIT +define+RAND
 
 test : $(SRCDIR)/$(HWMODULENAME).sv
 	@echo $(VERILOG_SOURCES)
-	@PARAMFN=$(SRCDIR)/XS_params.json $(MAKE) sim MODULE=tb_xs TOPLEVEL=$(TOPNAME)
+	@PARAMFN=$(SRCDIR)/params.json $(MAKE) sim MODULE=tb_xs TOPLEVEL=$(TOPNAME)
 	@echo -e "\n[Output]"
 	@cat output.log
 

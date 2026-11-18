@@ -23,10 +23,13 @@ git clone --recurse-submodules https://github.com/hwspec/xslookup-hwacc.git
 
 Verilator 5.044 is recommended.
 
-To build it locally:
+To build it locally, using the build script from
+[GarageWorks](https://github.com/hwspec/garageworks) (the Chisel AXI library
+this project depends on):
 
 ```bash
-sh chisel-axi-utils/misc/build_verilator.sh INSTDIR
+curl -O https://raw.githubusercontent.com/hwspec/garageworks/main/misc/build_verilator.sh
+sh build_verilator.sh INSTDIR
 ```
 
 NOTE: add INSTDIR/bin to PATH

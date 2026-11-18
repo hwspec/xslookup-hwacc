@@ -1,8 +1,8 @@
 package xs
 
-import axi._
-import axi.AxiLiteResp._
-import axi.AxiModuleParamsHelper._
+import garageworks._
+import garageworks.AxiLiteResp._
+import garageworks.AxiModuleParamsHelper._
 import upickle.default._
 
 import chisel3._
@@ -52,7 +52,7 @@ object XSModuleParams {
 
 
 class XSAXI(p : XSModuleParams, debugprint: Boolean = false)
-  extends chisel3.Module with axi.HasAxiLite32IO {
+  extends chisel3.Module with HasAxiLite32IO {
 
   val bw: Int = 32
 

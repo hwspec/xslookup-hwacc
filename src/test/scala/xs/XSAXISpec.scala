@@ -2,8 +2,8 @@ package xs
 
 import chisel3.simulator.scalatest.ChiselSim
 import org.scalatest.flatspec.AnyFlatSpec
-import axi._
-import axi.AxiModuleParamsHelper._
+import garageworks._
+import garageworks.AxiModuleParamsHelper._
 
 class XSAXISpec extends AnyFlatSpec with ChiselSim {
   val const1val = 0xbeefcafeL
