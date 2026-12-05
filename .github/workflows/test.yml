@@ -32,6 +32,5 @@ jobs:
       - name: Setup chisel-axi-utils and run tests
         shell: bash
         run: |
-          make -C chisel-axi-utils setup
-          source chisel-axi-utils/.venv/bin/activate
+          pip install garageworks
           sbt test
