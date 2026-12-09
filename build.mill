@@ -1,0 +1,52 @@
+//| mill-jvm-version: system
+package build
+
+import mill.*
+import mill.scalalib.*
+import millbuild.*
+
+object `package` extends SbtModule {
+
+  def extraSources = Task.Sources(
+    moduleDir / "rial-tmpfix" / "src" / "main" / "scala",
+    moduleDir / "berkeley-hardfloat" / "hardfloat" / "src" / "main" / "scala"
+  )
+
+  def sources = Task { super.sources() ++ extraSources() }
+
+  def mvnDeps = Seq(
+    Deps.jna,
+    Deps.jnaPlatform,
+    Deps.jfreechart,
+    Deps.commonsMath3,
+    Deps.spire,
+    Deps.scalaCompiler,
+    Deps.scalaParallelCollections,
+    Deps.garageworks,
+    Deps.chisel
+  )
+
+  def scalaVersion = "2.13.18"
+
+  def scalacOptions = Seq(
+    "-language:reflectiveCalls",
+    "-deprecation",
+    "-feature",
+    "-Xcheckinit",
+    "-Ymacro-annotations"
+  )
+
+  def scalacPluginMvnDeps = Seq(Deps.chiselPlugin)
+
+  def artifactName = "xskernel-chisel"
+
+  def repositories =
+    Seq("https://central.sonatype.com/repository/maven-snapshots/")
+
+  object test extends SbtTests, TestModule.ScalaTest {
+
+    def mvnDeps = Seq(Deps.scalatest)
+
+  }
+
+}
