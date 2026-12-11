@@ -174,4 +174,127 @@ the same on Ubuntu with Verilator.
   `Interpolation` test does.
 - None of the kernel modules are composed into a single top-level pipeline
   matching the full kernel formula above — each is still exercised and
-  evaluated (functionally and for resource usage) in isolation.
+  evaluated (functionally and for resource usage) in isolation. `XSAXI.scala`
+  wraps `CAMSearch` alone (search only, no interpolation/accumulation) behind
+  a GarageWorks AXI-Lite register map, exercised via `src/test/scala/xs/
+  XSAXISpec.scala` and the cocotb testbench `gwtests/tb_xs.py`
+  (`.gwconfig`'s `chiseltop`) — today's only module wired into the
+  GarageWorks/cocotb/FPGA flow. `src/test/scala/xs/minixs.scala` is a
+  pure-Scala reference model of the *complete* kernel (search + interpolate +
+  per-channel accumulate across nuclides, with a known-good checksum), used
+  today only as a standalone benchmark — see below, it becomes the golden
+  reference for the planned end-to-end pipeline. See "Planned: complete XS
+  lookup pipeline" below for closing this gap.
+
+## Planned: complete XS lookup pipeline (Algorithm 1)
+
+`cs2xsbench.pdf` (Tramm, Allen, Yoshii, Siegel, Wilson — "Efficient Algorithms
+for Monte Carlo Particle Transport on AI Accelerator Hardware",
+https://www.sciencedirect.com/science/article/pii/S0167819125000444) describes
+the XS lookup kernel in two parts:
+
+1. **Algorithm 1 / Listing 1 (Section 2)** — the actual per-particle compute
+   kernel: for a particle at energy `e`, for every nuclide `n` in the
+   material, binary-search `n`'s energy grid for the bounding gridpoints,
+   compute an interpolation factor `f`, then for every reaction channel `r`
+   interpolate `n`'s cross section and accumulate `density[n] * xs_interp`
+   into a running macroscopic cross section vector `Σ[r]`. This is the
+   "complete computation pipeline" referred to here, and the gap called out
+   above: today's modules implement its pieces, not the whole thing.
+2. **Sections 3–5** — a Cerebras WSE-2-specific scheme for decomposing that
+   data/computation across the WSE-2's ~750,000-PE 2D grid (energy-band
+   sorting, round-robin nuclide accumulation, diffusion-based load balancing,
+   tiling). This is particular to the WSE-2's distributed-memory wafer-scale
+   architecture and has no analogue in a single FPGA/ASIC accelerator core —
+   **out of scope** for this repo.
+
+### Design decisions
+
+- Hardcode one concrete combination for the first pipeline — `BinarySearch`
+  for the per-nuclide energy-grid search, the rial-based `Interpolation` for
+  the interpolation factor — rather than building a generic swappable
+  interface with no second implementation yet to justify it. Keep the
+  result shape generic where it's cheap to do so (see `dataHigh` below), so
+  swapping in `CAMSearch`/`InterpolationWithHardFloat` later is a small
+  change, not a rewrite.
+- Linear interpolation only for now. The paper's division-free "stochastic
+  interpolation" (sample a point uniformly between the two bounding
+  gridpoints via a PRNG, pick whichever side of the sample the particle's
+  energy falls on) was the single biggest speedup they found (65%) and is
+  attractive for FPGA/ASIC since it avoids floating-point division in
+  hardware entirely — deliberately deferred to a follow-on phase, after the
+  linear-interpolation pipeline is verified end-to-end.
+- Default sizing reuses `minixs`'s existing parameters (`n_nuclides=6`,
+  `n_gridpoints_per_nuclide=225`, `NXS=5` reaction channels) as Chisel
+  constructor parameters, so the design can scale up later (e.g. toward the
+  paper's 250 nuclides / 10,000 gridpoints) without a redesign.
+- Sequential per particle: one particle fully completes (looping internally
+  over nuclides, then reaction channels, reusing one search+interpolate+MAC
+  datapath) before the next starts — matches Algorithm 1's literal loop
+  structure and keeps the first control FSM simple to build and verify.
+  Parallelizing across nuclides/channels is left for a later optimization
+  phase.
+
+### Design sketch
+
+- **`BSRes`/`CAMRes`** (`BinarySearch.scala`/`CAMSearch.scala`) gain a
+  `dataHigh: UInt` field (the table entry immediately above `pos`, i.e.
+  `table(pos+1)`), populated by one extra read — always in-bounds since both
+  search engines already guarantee `pos <= n_entries-2` at completion. Small,
+  additive, non-breaking change (existing specs/call sites keep working
+  unchanged); gives a de facto common "lookup engine" result shape
+  (`found`/`pos`/`data`/`dataHigh`) shared by both existing search engines
+  without introducing an unused trait/interface layer.
+- **`XSPipeline`** (new, `src/main/scala/xs/XSPipeline.scala`) — the core
+  compute pipeline, parameterized by `n_nuclides`/`n_gridpoints`/`n_xs`/
+  `expW`/`sigW` and a `searchEngineGen` factory (defaults to `BinarySearch`).
+  Holds `n_nuclides` resident search-engine instances (one energy grid each)
+  and `n_nuclides` `SyncReadMem(n_gridpoints, Vec(n_xs, UInt(32.W)))` XS-data
+  memories (one row per gridpoint holding all reaction channels together, so
+  one read at `pos` and one at `pos+1` fetches everything needed for a
+  nuclide's whole channel loop). One `Interpolation` instance computes `f`
+  once per nuclide; a new `XSChannelMAC` block (built from the same
+  `rial.arith.AddFPGeneric`/`MultFPGeneric` primitives `Interpolation.scala`
+  already uses) computes `xs_interp = xs_high - f*(xs_high-xs_low)` and
+  accumulates `density[n] * xs_interp` into `n_xs` running registers — this
+  logic doesn't exist anywhere in the repo yet; it's the actual gap being
+  filled. `Decoupled` particle-energy input, `Decoupled` `Vec(n_xs)` result
+  output.
+- **`XSKernelAXI`** (new, `src/main/scala/xs/XSKernelAXI.scala`) — AXI-Lite
+  wrapper mirroring `XSAXI.scala`'s register-map conventions (const/git-hash
+  id regs, soft reset, `inQ`/`outQ` push/pop + start-feed trigger, MMIO load
+  regions analogous to `fillCAM_rw` for the energy grids/XS data/densities).
+- **`minixs.scala`** gets a small additive refactor: extract a pure
+  `lookupOneParticle(...)` function so the existing benchmark and the new
+  RTL-comparison tests share one reference implementation of Algorithm 1
+  instead of re-deriving it twice.
+- New tests: extend `BinarySearchSpec`/`CAMSearchSpec` for `dataHigh`; new
+  `XSPipelineSpec`/`XSKernelAXISpec` checking bit-exact agreement against
+  `minixs.lookupOneParticle`.
+
+### Next steps (phased)
+
+1. **RTL + Scala/ChiselSim verification** (the design above) — `sbt test`/
+   `mill test` only; no GarageWorks/cocotb/FPGA changes.
+2. **GarageWorks/cocotb wiring** — not started. Looking at
+   `gwtests/Makefile.gw`/`gwtests/xs.mk`/`.gwconfig`, the current setup
+   appears built around one `chiseltop`/one `HWMODULENAME` per project
+   (`Makefile.gw`'s `include $(wildcard *.mk)` means a second `*.mk` would
+   just clobber `xs.mk`'s plain variable assignments). Open question to
+   resolve before this phase starts: does `XSKernelAXI` replace `XSAXI` as
+   the project's one gwscript top (lowest risk, no shared-infra changes —
+   `XSAXI`'s CAMSearch-only demo would live on only as a Scala-level test,
+   same as how the individual search/interpolation modules already do once
+   superseded by composition), or does `Makefile.gw`/`.gwconfig` need
+   generalizing first to run two tops side by side? Needs a cocotb
+   testbench (e.g. `gwtests/tb_xskernel.py`) with golden-reference test
+   vectors — generating them from `minixs` (rather than re-deriving the
+   reference math a second time in Python) avoids float-rounding mismatches
+   between a hand-ported Python model and the Scala one.
+3. **FPGA bring-up** (AMD Alveo V80 w/ AVED, `gwscript --fpga`) — once (2) is
+   working in cocotb/Verilator, the same register-map/testbench should carry
+   over to real hardware with no additional RTL design needed.
+
+Explicitly out of scope throughout: stochastic interpolation, the WSE-2
+multi-PE communication/load-balancing/tiling algorithms, and parallelizing
+across nuclides or reaction channels — all deferred to later phases.
