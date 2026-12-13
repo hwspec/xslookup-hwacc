@@ -272,6 +272,45 @@ the XS lookup kernel in two parts:
   `XSPipelineSpec`/`XSKernelAXISpec` checking bit-exact agreement against
   `minixs.lookupOneParticle`.
 
+### Bridging the existing search + reciprocal-estimate modules into the pipeline
+
+`BinarySearch` (the search engine) and the rial-based `Interpolation` (the
+reciprocal-estimate `f = (h-e)/(h-l)`) are both already built and tested in
+isolation. Walking the reference algorithm end to end to see exactly what
+sits between them and a working pipeline surfaces the same gaps as above, a
+bit more concretely:
+
+- `BinarySearch` only ever returns `table(pos)`; `Interpolation` additionally
+  needs `table(pos+1)` (`e_higher`). This is the `dataHigh` gap above —
+  either extend `BinarySearch`'s result bundle with one extra, always
+  in-bounds memory read (recommended; keeps a single table), or leave
+  `BinarySearch` unmodified and have the pipeline hold a second, independent
+  copy of each energy grid to read at `pos`/`pos+1` directly (no changes to
+  `BinarySearch`, but duplicates every grid).
+- Neither existing module ever touches the per-reaction-channel XS data
+  (`[nuclide][gridpoint][channel]`) — that memory, and the addressing from
+  `pos`/`pos+1` into it, doesn't exist in RTL yet.
+- The MAC step itself — `xs_interp = xs_higher - f*(xs_higher-xs_lower)`,
+  then `density[n]*xs_interp` accumulated into a running `macro_xs[r]` — is
+  new arithmetic with no existing module to reuse; `Interpolation` stops at
+  producing `f`. Plan is to build this from the same `AddFPGeneric`/
+  `MultFPGeneric` primitives `Interpolation.scala` already depends on, for
+  consistency (`XSChannelMAC` above).
+- How many nuclides are resident at once: one `BinarySearch`/XS-data-memory
+  pair per nuclide (no reload between nuclides, modest area since each table
+  is small) vs. a single shared search engine with the table reswapped per
+  nuclide (less area, but a reload cost per nuclide per particle). Current
+  direction is "one pair per nuclide, all resident" — avoiding reload
+  overhead from the start, given how expensive the WSE-2 paper found
+  reloads/data movement to be at scale — but still open for discussion.
+- Sequencing across particles: the reference algorithm's only parallelism is
+  across particles (nuclides/channels are strictly sequential within one
+  particle). The current plan keeps that shape for the first RTL version —
+  one datapath, time-multiplexed over nuclides and channels, one particle
+  fully drained before the next starts — with particle-level parallelism
+  (multiple engines, or pipelining particles through a shared datapath) left
+  as a later option rather than a day-one requirement.
+
 ### Next steps (phased)
 
 1. **RTL + Scala/ChiselSim verification** (the design above) — `sbt test`/
