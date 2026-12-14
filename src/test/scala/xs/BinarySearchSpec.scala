@@ -112,11 +112,13 @@ class BinarySearchSpec extends AnyFlatSpec with ChiselSim  {
 
         val pos = c.io.out.bits.pos.peek().litValue.toInt
         val data = c.io.out.bits.data.peek().litValue.toInt
+        val dataHigh = c.io.out.bits.dataHigh.peek().litValue.toInt
         val posref = BinarySearchRef.search(v, table, debugprint)
         if(debugprint)
           println(f"pos=$pos:$posref data=$data:${table(posref)}")
         assert(pos == posref, s"position no match: dut=$pos ref=$posref")
         assert(data == table(posref), s"data no match: dut=$data ref=${table(posref)}")
+        assert(dataHigh == table(posref+1), s"dataHigh no match: dut=$dataHigh ref=${table(posref+1)}")
         c.clock.step()
         c.io.out.ready.poke(false)
       }
@@ -165,12 +167,15 @@ class BinarySearchSpec extends AnyFlatSpec with ChiselSim  {
         }
         val pos = c.io.out.bits.pos.peek().litValue.toInt
         val data = c.io.out.bits.data.peek().litValue.toInt
+        val dataHigh = c.io.out.bits.dataHigh.peek().litValue.toInt
         val fpval = BigInt2Float(data)
+        val fpvalHigh = BigInt2Float(dataHigh)
         val posref = BinarySearchRef.search[Float](v, tablefp, debugprint)
         if(debugprint)
           println(f"pos=$pos:$posref data=$fpval:${tablefp(posref)}")
         assert(pos == posref, s"position no match: dut=$pos ref=$posref")
         assert(fpval == tablefp(posref), s"data no match: dut=$fpval ref=${tablefp(posref)}")
+        assert(fpvalHigh == tablefp(posref+1), s"dataHigh no match: dut=$fpvalHigh ref=${tablefp(posref+1)}")
         c.clock.step()
         c.io.out.ready.poke(false)
       }

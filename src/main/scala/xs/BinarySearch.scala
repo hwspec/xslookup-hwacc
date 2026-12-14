@@ -13,6 +13,9 @@ class BSRes(bwpos: Int = 8, bwdata: Int = 32) extends Bundle {
   val found = Bool()
   val pos  = UInt(bwpos.W)
   val data = UInt(bwdata.W)
+  // value of the table entry immediately above `pos` (i.e. table(pos+1)).
+  // Always in-bounds: the search FSM only ever completes with pos <= n_entries-2.
+  val dataHigh = UInt(bwdata.W)
 }
 
 class BinarySearch(n_entries: Int = 225, expW: Int = 8, sigW: Int = 23,
@@ -49,6 +52,8 @@ class BinarySearch(n_entries: Int = 225, expW: Int = 8, sigW: Int = 23,
 
   val readposreq = Wire(UInt(bwpos.W))
   val readdata = Wire(UInt(bwdata.W))
+  val readposreqHigh = Wire(UInt(bwpos.W))
+  val readdataHigh = Wire(UInt(bwdata.W))
 
   readposreq := leftReg + ((rightReg - leftReg) >> 1)
 
@@ -61,6 +66,7 @@ class BinarySearch(n_entries: Int = 225, expW: Int = 8, sigW: Int = 23,
   io.out.bits.found := false.B
   io.out.bits.pos := 0.U
   io.out.bits.data := 0.U
+  io.out.bits.dataHigh := 0.U
 
   // receive a new request
   io.in.ready := !insearchReg && !io.we_table
@@ -104,13 +110,16 @@ class BinarySearch(n_entries: Int = 225, expW: Int = 8, sigW: Int = 23,
         stepsReg, leftReg, rightReg, (rightReg - leftReg), readposreq, readdata)
     }
   }
+  readposreqHigh := (readposreq + 1.U)(bwpos-1, 0) // always in-bounds: readposreq <= n_entries-2 at completion
   readdata := mem.read(readposreq, io.in.valid || insearchReg) // only request a read when needed
+  readdataHigh := mem.read(readposreqHigh, io.in.valid || insearchReg)
 
   io.out.valid := outValidReg
   when(io.out.ready && outValidReg) {
     io.out.bits.found := foundReg
     io.out.bits.pos := posReg
     io.out.bits.data := readdata
+    io.out.bits.dataHigh := readdataHigh
     outValidReg := false.B
     if (debugprint) {
       printf("out: found=%d pos=%d data=%d\n", foundReg, posReg, readdata)
@@ -158,6 +167,8 @@ class BinarySearchFP(n_entries: Int = 225, expW: Int = 8, sigW: Int = 23,
 
   val readposreq = Wire(UInt(bwpos.W))
   val readdata = Wire(UInt(bwdata.W))
+  val readposreqHigh = Wire(UInt(bwpos.W))
+  val readdataHigh = Wire(UInt(bwdata.W))
 
   readposreq := leftReg + ((rightReg - leftReg) >> 1)
 
@@ -170,6 +181,7 @@ class BinarySearchFP(n_entries: Int = 225, expW: Int = 8, sigW: Int = 23,
   io.out.bits.found := false.B
   io.out.bits.pos := 0.U
   io.out.bits.data := 0.U
+  io.out.bits.dataHigh := 0.U
 
   // receive a new request
   io.in.ready := !insearchReg && !io.we_table
@@ -223,13 +235,16 @@ class BinarySearchFP(n_entries: Int = 225, expW: Int = 8, sigW: Int = 23,
         stepsReg, leftReg, rightReg, (rightReg - leftReg), readposreq, readdata)
     }
   }
+  readposreqHigh := (readposreq + 1.U)(bwpos-1, 0) // always in-bounds: readposreq <= n_entries-2 at completion
   readdata := mem.read(readposreq, io.in.valid || insearchReg) // only request a read when needed
+  readdataHigh := mem.read(readposreqHigh, io.in.valid || insearchReg)
 
   io.out.valid := outValidReg
   when(io.out.ready && outValidReg) {
     io.out.bits.found := foundReg
     io.out.bits.pos := posReg
     io.out.bits.data := readdata
+    io.out.bits.dataHigh := readdataHigh
     outValidReg := false.B
     if (debugprint) {
       printf("out: found=%d pos=%d data=%d\n", foundReg, posReg, readdata)

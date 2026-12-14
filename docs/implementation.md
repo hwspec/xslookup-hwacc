@@ -210,12 +210,19 @@ the XS lookup kernel in two parts:
 
 ### Design decisions
 
-- Hardcode one concrete combination for the first pipeline — `BinarySearch`
-  for the per-nuclide energy-grid search, the rial-based `Interpolation` for
-  the interpolation factor — rather than building a generic swappable
-  interface with no second implementation yet to justify it. Keep the
-  result shape generic where it's cheap to do so (see `dataHigh` below), so
-  swapping in `CAMSearch`/`InterpolationWithHardFloat` later is a small
+- `CAMSearch` is the per-nuclide energy-grid search engine for the actual
+  pipeline (single-cycle lookup; the per-nuclide tables are small enough —
+  default 225 entries — that CAM's one-comparator-per-entry cost is
+  acceptable). `BinarySearch` is kept and maintained in parallel purely as
+  the comparison point for the repo's "energy-grid lookup: binary search vs.
+  CAM-style parallel search" resource-usage study — it is not the pipeline's
+  search engine. A constructor parameter on `XSPipeline` will select between
+  the two (see `searchEngineGen` below) so the comparison can be run with
+  the exact same pipeline wrapped around either engine, rather than
+  maintaining two separate pipeline implementations.
+- The rial-based `Interpolation` is used for the interpolation factor.
+  Result shape is kept generic where it's cheap to do so (see `dataHigh`
+  below), so swapping in `InterpolationWithHardFloat` later is a small
   change, not a rewrite.
 - Linear interpolation only for now. The paper's division-free "stochastic
   interpolation" (sample a point uniformly between the two bounding
@@ -247,7 +254,11 @@ the XS lookup kernel in two parts:
   without introducing an unused trait/interface layer.
 - **`XSPipeline`** (new, `src/main/scala/xs/XSPipeline.scala`) — the core
   compute pipeline, parameterized by `n_nuclides`/`n_gridpoints`/`n_xs`/
-  `expW`/`sigW` and a `searchEngineGen` factory (defaults to `BinarySearch`).
+  `expW`/`sigW` and a `searchEngineGen` factory (defaults to `CAMSearch`,
+  the pipeline's actual search engine; switchable to `BinarySearch` via the
+  same parameter for the binary-search-vs-CAM comparison study — both
+  expose the same `found`/`pos`/`data`/`dataHigh` result shape via `BSRes`/
+  `CAMRes`, so the rest of the pipeline doesn't change when swapped).
   Holds `n_nuclides` resident search-engine instances (one energy grid each)
   and `n_nuclides` `SyncReadMem(n_gridpoints, Vec(n_xs, UInt(32.W)))` XS-data
   memories (one row per gridpoint holding all reaction channels together, so
@@ -314,7 +325,13 @@ bit more concretely:
 ### Next steps (phased)
 
 1. **RTL + Scala/ChiselSim verification** (the design above) — `sbt test`/
-   `mill test` only; no GarageWorks/cocotb/FPGA changes.
+   `mill test` only; no GarageWorks/cocotb/FPGA changes. For manual/waveform
+   checks of an individual piece before it's composed (e.g. `dataHigh`), use
+   plain Verilator/cocotb against that module's generated Verilog directly —
+   **not** a new per-primitive AXI wrapper/GarageWorks testbench. The
+   GarageWorks/cocotb/FPGA testbench (phase 2) targets the *complete
+   pipeline* (`XSKernelAXI`) only; no AXI wrapper is planned for individual
+   modules like `BinarySearch` or `CAMSearch` in isolation.
 2. **GarageWorks/cocotb wiring** — not started. Looking at
    `gwtests/Makefile.gw`/`gwtests/xs.mk`/`.gwconfig`, the current setup
    appears built around one `chiseltop`/one `HWMODULENAME` per project
