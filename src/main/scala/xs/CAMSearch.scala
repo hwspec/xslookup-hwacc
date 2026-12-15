@@ -11,6 +11,9 @@ import common.GenVerilog
 class CAMRes(bwpos: Int = 8, bwdata: Int = 32) extends Bundle {
   val pos  = UInt(bwpos.W)
   val data = UInt(bwdata.W)
+  // value of the table entry immediately above `pos` (i.e. table(pos+1)).
+  // Always in-bounds: idx is already clamped to n_entries-2 max.
+  val dataHigh = UInt(bwdata.W)
 }
 
 class CAMSearch(n_entries: Int = 225, expW: Int = 8, sigW: Int = 23,
@@ -50,6 +53,7 @@ class CAMSearch(n_entries: Int = 225, expW: Int = 8, sigW: Int = 23,
   io.out.valid := io.in.valid
   io.out.bits.pos := idx
   io.out.bits.data := camReg(idx)
+  io.out.bits.dataHigh := camReg(idx + 1.U)
 }
 
 object CAMSearch extends App {
@@ -109,6 +113,7 @@ class CAMSearchFP(n_entries: Int = 225, expW: Int = 8, sigW: Int = 23,
   io.out.valid := io.in.valid
   io.out.bits.pos := idx
   io.out.bits.data := camReg(idx)
+  io.out.bits.dataHigh := camReg(idx + 1.U)
 }
 
 object CAMSearchFP extends App {
@@ -160,6 +165,7 @@ class CAMSearchFPNoSign(n_entries: Int = 225, expW: Int = 8, sigW: Int = 23,
   io.out.valid := io.in.valid
   io.out.bits.pos := idx
   io.out.bits.data := camReg(idx)
+  io.out.bits.dataHigh := camReg(idx + 1.U)
 }
 
 object CAMSearchFPNoSign extends App {

@@ -44,9 +44,11 @@ class CAMSearchSpec extends AnyFlatSpec with ChiselSim {
         val refpos = BinarySearchRef.search(k, table)
         val pos = dut.io.out.bits.pos.peek().litValue
         val data = dut.io.out.bits.data.peek().litValue
+        val dataHigh = dut.io.out.bits.dataHigh.peek().litValue
         println(s"key=$k pos=$pos data=$data refpos=$refpos")
 
         assert(pos == refpos, s"key=$k pos=$pos data=$data refpos=$refpos")
+        assert(dataHigh == table(refpos+1), s"key=$k dataHigh=$dataHigh ref=${table(refpos+1)}")
 
         dut.clock.step()
       }
@@ -71,10 +73,13 @@ class CAMSearchSpec extends AnyFlatSpec with ChiselSim {
         val refpos = BinarySearchRef.search[Float](k, tablefp)
         val pos = dut.io.out.bits.pos.peek().litValue
         val data = dut.io.out.bits.data.peek().litValue
+        val dataHigh = dut.io.out.bits.dataHigh.peek().litValue
+        val fpvalHigh = xs.FPBigIntUtil.BigInt2Float(dataHigh)
         //val fpval = BigInt2Float(data)
         // println(s"key=$k pos=$pos data=$fpval refpos=$refpos")
 
         assert(pos == refpos, s"key=$k pos=$pos data=$data refpos=$refpos")
+        assert(fpvalHigh == tablefp(refpos+1), s"key=$k dataHigh=$fpvalHigh ref=${tablefp(refpos+1)}")
 
         dut.clock.step()
       }
