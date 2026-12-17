@@ -129,6 +129,29 @@ Standalone `SyncReadMem` microbenchmark (default 225 entries, self-initializing
 with `i -> i`), used purely to get a yosys baseline gate/LUT count for the
 memory primitive itself, independent of the search logic.
 
+### `XSChannelData.scala`
+Per-nuclide reaction-channel cross section data store — the hardware
+equivalent of one nuclide's slice of the reference kernel's
+`nuclide_xs_data[n_nuclides][n_gridpoints][n_xs]` array (completely separate
+from the energy-grid tables inside `BinarySearch`/`CAMSearch`, which only
+store the search keys).
+
+- `XSChannelData(n_gridpoints=225, n_xs=5, expW=8, sigW=23)` — one
+  `SyncReadMem(n_gridpoints, Vec(n_xs, UInt))`: one row per gridpoint holding
+  all `n_xs` channel values together (matching the reference array's layout,
+  where the channel dimension is fastest-varying), so a single read returns
+  every channel's value for that gridpoint in one cycle.
+- Write-load port is one word at a time, addressed by separate
+  `waddrGridpoint`/`waddrChannel` fields (not a flattened index) via a
+  masked `SyncReadMem.write`, avoiding the need for an in-RTL divider to
+  split a combined address since `n_xs` isn't a power of 2.
+- Two independent read ports (`raddrLow`/`rowLow`, `raddrHigh`/`rowHigh`),
+  each returning the full `n_xs`-wide row — meant to be driven with a search
+  engine's `pos`/`pos+1` (see `dataHigh` below) to fetch `xs_lower`/
+  `xs_higher` for every reaction channel at once.
+- Multiple nuclides are modeled by instantiating this module once per
+  nuclide (not yet done — see "Planned: complete XS lookup pipeline" below).
+
 ### `common/GenVerilog.scala`
 Thin wrapper around `circt.stage.ChiselStage.emitSystemVerilogFile`. The
 kernel modules' `object X extends App { GenVerilog.generate(new X(...)) }`
@@ -152,6 +175,11 @@ drivers, when run, write SystemVerilog to `generated/<ModuleName>.sv` with
   reference `(h-e)/(h-l)`) and `InterpolationWithHardFloat` (currently only
   drives one fixed input through and prints, doesn't assert equality).
 - `SRAMtestSpec` — basic read/write sanity check for `SRAMtest`.
+- `XSChannelDataSpec` — loads every `(gridpoint, channel)` word with a
+  distinct value, then reads back full rows at several gridpoints (including
+  a boundary case) checking both the `row` and `row+1` reads against a Scala
+  reference table. Passing; no search/interpolation/MAC wired in yet — purely
+  verifies the memory and write/read addressing in isolation.
 - `FPBigIntUtil.scala` — `Float2BigInt`/`BigInt2Float`/`UnpackFloat`/`PackFloat`
   helpers used throughout the specs to poke/peek packed FP32 bit patterns.
 - `RialUtil.scala` — small helper used by `InterpolationSpec` for the rial
@@ -179,7 +207,18 @@ the same on Ubuntu with Verilator.
   a GarageWorks AXI-Lite register map, exercised via `src/test/scala/xs/
   XSAXISpec.scala` and the cocotb testbench `gwtests/tb_xs.py`
   (`.gwconfig`'s `chiseltop`) — today's only module wired into the
-  GarageWorks/cocotb/FPGA flow. `src/test/scala/xs/minixs.scala` is a
+  GarageWorks/cocotb/FPGA flow. Confirmed working end-to-end through
+  `gwscript`'s `testhw` stage on real FPGA hardware (AMD Alveo V80 w/ AVED)
+  as of 2026-12-15. Getting there required adding `gwtests/xs.py` — a
+  minimal `TargetBridge(COCOTB_Bridge)` subclass that didn't exist yet.
+  `Makefile.gw`'s `fpga_tb_%.py: tb_%.py $(BRIDGEBN).py` rule (with
+  `BRIDGEBN=xs` from `xs.mk`) requires that file to run
+  `conv_cocotb_to_fpga`; since it had never been created (this project's
+  `tb_xs.py` imports `COCOTB_Bridge` directly rather than through a local
+  bridge subclass, so GarageWorks' usual `gwscript --setup` scaffolding step
+  was never exercised here), `make`'s pattern-rule resolution silently
+  dropped the rule and reported the misleading `no rule to make target
+  'hw_xs'` instead of naming the missing file. `src/test/scala/xs/minixs.scala` is a
   pure-Scala reference model of the *complete* kernel (search + interpolate +
   per-channel accumulate across nuclides, with a known-good checksum), used
   today only as a standalone benchmark — see below, it becomes the golden
@@ -321,6 +360,21 @@ bit more concretely:
   fully drained before the next starts — with particle-level parallelism
   (multiple engines, or pipelining particles through a shared datapath) left
   as a later option rather than a day-one requirement.
+
+### Progress so far (building the design sketch above incrementally)
+
+- Done: `dataHigh` added to `BSRes` (`BinarySearch`/`BinarySearchFP`) and to
+  `CAMRes` (`CAMSearch`/`CAMSearchFP`/`CAMSearchFPNoSign`), each with
+  extended specs asserting it against the reference table.
+- Done: `XSChannelData` (see "Kernel hardware modules" above), tested
+  standalone — memory/addressing only, not yet wired to any search engine.
+- Not started: `XSChannelMAC` (the interpolate+accumulate datapath),
+  `XSPipeline` (composing a search engine + `Interpolation` + `XSChannelData`
+  + `XSChannelMAC` for one nuclide, then `n_nuclides` of them), `XSKernelAXI`,
+  the `minixs` reference-function refactor, and the pipeline-level tests.
+- Building incrementally, one small/independently-testable piece at a time
+  rather than all at once, each verified with `mill test`/`sbt test` before
+  moving to the next.
 
 ### Next steps (phased)
 
