@@ -152,6 +152,33 @@ store the search keys).
 - Multiple nuclides are modeled by instantiating this module once per
   nuclide (not yet done — see "Planned: complete XS lookup pipeline" below).
 
+### `XSChannelMAC.scala`
+Pipelined interpolate + accumulate for one reaction channel — the new
+arithmetic the reference kernel's inner loop needs that nothing else in the
+repo computes: `Interpolation` stops at producing `f`.
+
+```
+xs_interp = xs_higher - f * (xs_higher - xs_lower)
+accOut    = accIn + density * xs_interp
+```
+
+- `XSChannelMAC(bw=32)` — 5-stage pipeline (sub, mul, sub, mul, accumulate),
+  one `rial.arith.AddFPGeneric`/`MultFPGeneric` op per stage (same
+  primitives `Interpolation.scala` uses), with a register between *every*
+  stage — mirroring `Interpolation.scala`'s own register-balancing style
+  rather than chaining all 5 FP ops combinationally in one cycle. That
+  single-op-per-cycle discipline is what determines fMax; it's unrelated to
+  which module conceptually "owns" a register. Every side-input that meets
+  a later stage (`f`, `xs_higher`, `density`, `accIn`) is delayed by exactly
+  as many registers as its partner, so nothing arrives early or late.
+- Fixed 5-cycle latency, 1-input/cycle throughput (new inputs can be
+  presented every cycle; nothing stalls).
+- No internal per-channel state: `accIn`/`accOut` stream the running total
+  in and out — the caller (`XSPipeline`) owns the actual per-channel
+  accumulator registers and feeds/captures them. Keeps this module a
+  stateless, reusable pipelined ALU rather than tying it to a specific
+  `n_xs`.
+
 ### `common/GenVerilog.scala`
 Thin wrapper around `circt.stage.ChiselStage.emitSystemVerilogFile`. The
 kernel modules' `object X extends App { GenVerilog.generate(new X(...)) }`
@@ -180,6 +207,14 @@ drivers, when run, write SystemVerilog to `generated/<ModuleName>.sv` with
   a boundary case) checking both the `row` and `row+1` reads against a Scala
   reference table. Passing; no search/interpolation/MAC wired in yet — purely
   verifies the memory and write/read addressing in isolation.
+- `XSChannelMACSpec` — two tests, both with hand-fed inputs (no search or
+  `Interpolation` wired in yet): fixed + random values streamed back-to-back
+  one per cycle (exercises the 1-input/cycle throughput claim, not just a
+  single shot), checked bit-exact against a Scala float reference; and a
+  chained-accumulation test mirroring how `XSPipeline` will use this module —
+  one channel's running total fed back in as `accIn` for the next nuclide's
+  contribution, `accIn=0` to start, compared against sequential Scala
+  accumulation. Passing.
 - `FPBigIntUtil.scala` — `Float2BigInt`/`BigInt2Float`/`UnpackFloat`/`PackFloat`
   helpers used throughout the specs to poke/peek packed FP32 bit patterns.
 - `RialUtil.scala` — small helper used by `InterpolationSpec` for the rial
@@ -368,10 +403,13 @@ bit more concretely:
   extended specs asserting it against the reference table.
 - Done: `XSChannelData` (see "Kernel hardware modules" above), tested
   standalone — memory/addressing only, not yet wired to any search engine.
-- Not started: `XSChannelMAC` (the interpolate+accumulate datapath),
-  `XSPipeline` (composing a search engine + `Interpolation` + `XSChannelData`
-  + `XSChannelMAC` for one nuclide, then `n_nuclides` of them), `XSKernelAXI`,
-  the `minixs` reference-function refactor, and the pipeline-level tests.
+- Done: `XSChannelMAC` (see "Kernel hardware modules" above), tested
+  standalone with hand-fed inputs — not yet wired to `Interpolation` or
+  `XSChannelData`.
+- Not started: `XSPipeline` (composing a search engine + `Interpolation` +
+  `XSChannelData` + `XSChannelMAC` for one nuclide, then `n_nuclides` of
+  them), `XSKernelAXI`, the `minixs` reference-function refactor, and the
+  pipeline-level tests.
 - Building incrementally, one small/independently-testable piece at a time
   rather than all at once, each verified with `mill test`/`sbt test` before
   moving to the next.
