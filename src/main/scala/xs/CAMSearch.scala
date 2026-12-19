@@ -9,6 +9,11 @@ import chisel3.util._
 import common.GenVerilog
 
 class CAMRes(bwpos: Int = 8, bwdata: Int = 32) extends Bundle {
+  // always true: a combinational CAM comparison never fails to produce a
+  // lower-bound index. Present (hardwired) purely so CAMRes structurally
+  // matches BSRes, letting a caller treat either search engine's result the
+  // same way.
+  val found = Bool()
   val pos  = UInt(bwpos.W)
   val data = UInt(bwdata.W)
   // value of the table entry immediately above `pos` (i.e. table(pos+1)).
@@ -51,6 +56,7 @@ class CAMSearch(n_entries: Int = 225, expW: Int = 8, sigW: Int = 23,
 
   io.in.ready := true.B
   io.out.valid := io.in.valid
+  io.out.bits.found := true.B
   io.out.bits.pos := idx
   io.out.bits.data := camReg(idx)
   io.out.bits.dataHigh := camReg(idx + 1.U)
@@ -111,6 +117,7 @@ class CAMSearchFP(n_entries: Int = 225, expW: Int = 8, sigW: Int = 23,
 
   io.in.ready := true.B
   io.out.valid := io.in.valid
+  io.out.bits.found := true.B
   io.out.bits.pos := idx
   io.out.bits.data := camReg(idx)
   io.out.bits.dataHigh := camReg(idx + 1.U)
@@ -163,6 +170,7 @@ class CAMSearchFPNoSign(n_entries: Int = 225, expW: Int = 8, sigW: Int = 23,
 
   io.in.ready := true.B
   io.out.valid := io.in.valid
+  io.out.bits.found := true.B
   io.out.bits.pos := idx
   io.out.bits.data := camReg(idx)
   io.out.bits.dataHigh := camReg(idx + 1.U)

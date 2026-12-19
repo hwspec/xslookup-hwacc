@@ -49,6 +49,7 @@ class CAMSearchSpec extends AnyFlatSpec with ChiselSim {
 
         assert(pos == refpos, s"key=$k pos=$pos data=$data refpos=$refpos")
         assert(dataHigh == table(refpos+1), s"key=$k dataHigh=$dataHigh ref=${table(refpos+1)}")
+        dut.io.out.bits.found.expect(true)
 
         dut.clock.step()
       }
@@ -80,6 +81,7 @@ class CAMSearchSpec extends AnyFlatSpec with ChiselSim {
 
         assert(pos == refpos, s"key=$k pos=$pos data=$data refpos=$refpos")
         assert(fpvalHigh == tablefp(refpos+1), s"key=$k dataHigh=$fpvalHigh ref=${tablefp(refpos+1)}")
+        dut.io.out.bits.found.expect(true)
 
         dut.clock.step()
       }
