@@ -69,8 +69,10 @@ IEEE754-shaped single-precision comparators, parameterized by `expW`/`sigW`
   `left=0, right=n_entries-1`, repeatedly computes `mid = left + (right-left)>>1`,
   reads `mem(mid)`, and narrows the interval using plain `UInt` `>` comparison
   until `right <= left+1`, at which point `pos=left` is the lower-bound result
-  (`found`, `pos`, `data` returned via `BSRes`). One comparison step per clock
-  (~`log2(n_entries)` cycles).
+  (`found`, `pos`, `data`, `dataHigh` returned via `BSRes` — `dataHigh` is
+  `table(pos+1)`, one extra always-in-bounds read, added for interpolation).
+  One comparison step per clock (~`log2(n_entries)` cycles, though not
+  perfectly fixed — see `XSNuclideLookup.scala` below for why that matters).
 - `BinarySearchFP` — structurally identical FSM, but the `rightReg > leftReg+1`
   and `readdata > keyReg` comparisons are replaced with two `FPComparatorGT`
   instances, so the search operates on packed FP32 bit patterns instead of
@@ -88,7 +90,11 @@ table is compared in parallel every cycle, no FSM.
   `matchVec = camReg.map(_ > in.bits)` (integer `<` against the key) combined
   with `PriorityEncoder` to find the first entry greater than the key, then
   `idx` is adjusted at the boundaries (below first entry -> 0, above last
-  entry -> `n_entries-2`, otherwise `matchIndex-1`).
+  entry -> `n_entries-2`, otherwise `matchIndex-1`). Result (`CAMRes`) is
+  `found` (hardwired `true`, since a combinational CAM comparison never
+  fails), `pos`, `data`, `dataHigh` (`camReg(idx+1)`, always in-bounds) —
+  the same shape as `BSRes`, so a caller can treat either engine's result
+  identically.
 - `CAMSearchFP` — same idea, but instantiates one `FPComparatorLT` *per table
   entry* (225 separate comparator modules) instead of a bare `<`; also has
   `writeCam`/`readCam`.
@@ -179,6 +185,47 @@ accOut    = accIn + density * xs_interp
   stateless, reusable pipelined ALU rather than tying it to a specific
   `n_xs`.
 
+### `XSNuclideLookup.scala`
+Single-nuclide lookup pipeline — the first point `CAMSearch`/`BinarySearch`,
+`XSChannelData`, `Interpolation`, and `XSChannelMAC` (all built and tested
+independently) actually get wired together into a working path. Scope: one
+nuclide, one particle at a time — `density` is a plain externally-held input
+rather than a loadable register, since there's only one nuclide here.
+`n_nuclides` of these, chained via `XSChannelMAC`'s `accIn`/`accOut`, is
+`XSPipeline` (planned, not yet built).
+
+- `XSNuclideLookup(n_gridpoints=225, n_xs=5, expW=8, sigW=23, useCAM=true)`
+  — `useCAM` picks `CAMSearch` (default) or `BinarySearch` at Chisel
+  elaboration time (a Scala `if`/`else`, not a runtime mux — the unused
+  engine costs zero area in the generated hardware).
+- 5-state FSM: `sIdle` (accept a particle) → `sSearch` (drive the search
+  engine, wait on its `Decoupled` handshake) → `sInterpWait` (fixed 3-cycle
+  wait for `Interpolation`'s `f`) → `sChannelLoop` (stream the `n_xs`
+  channels through `XSChannelMAC`, `accIn=0`) → `sOutput`. The search stage
+  is handshake-driven rather than a hardcoded cycle count specifically
+  because `BinarySearch`'s latency isn't perfectly fixed (see
+  `BinarySearch.scala` above) — the same wait logic works unmodified for
+  both engines.
+- `Interpolation`'s and `XSChannelMAC`'s outputs are referenced directly
+  once their inputs have been held stable long enough, rather than captured
+  into extra registers — both are "stable-in, valid-out-after-N-cycles,
+  stays-valid-while-stable" blocks, not one-shot latches.
+- **A real race condition found and fixed while building this**: the
+  search-engine request (`in.valid`) was initially held asserted for the
+  *entire* wait, not just until accepted. Harmless for `CAMSearch` (always
+  `ready`, completes same cycle), but for `BinarySearch`: the moment its
+  search finishes, `insearchReg` clears and `io.in.ready` goes true again
+  on the *same cycle* `io.out.valid` first fires — so the still-asserted
+  request got spuriously re-accepted right as the result was being read,
+  corrupting `BinarySearch`'s state for the next particle. Symptom: the
+  `useCAM=true` test passed first try; `useCAM=false` produced `Infinity`
+  starting from the *second* particle (the first one happened to still be
+  using a clean module instance). Fixed with a one-shot request latch
+  (`reqSentReg`) that drops `in.valid` as soon as it's accepted. Worth
+  remembering for `XSPipeline`: the same pattern (don't hold a Decoupled
+  request asserted past acceptance) applies to each of its `n_nuclides`
+  search-engine instances too.
+
 ### `common/GenVerilog.scala`
 Thin wrapper around `circt.stage.ChiselStage.emitSystemVerilogFile`. The
 kernel modules' `object X extends App { GenVerilog.generate(new X(...)) }`
@@ -215,6 +262,13 @@ drivers, when run, write SystemVerilog to `generated/<ModuleName>.sv` with
   one channel's running total fed back in as `accIn` for the next nuclide's
   contribution, `accIn=0` to start, compared against sequential Scala
   accumulation. Passing.
+- `XSNuclideLookupSpec` — one reference function in Scala, run against the
+  pipeline with `useCAM=true` *and* `useCAM=false` (same test logic, same
+  energy grid/XS data/density, both search engines), across 8 particle
+  energies (both out-of-range sides, exact endpoints, several interior
+  points). Passing for both — this is the test that caught the `BinarySearch`
+  race condition described under `XSNuclideLookup.scala` above (`useCAM=true`
+  passed before the fix; `useCAM=false` didn't).
 - `FPBigIntUtil.scala` — `Float2BigInt`/`BigInt2Float`/`UnpackFloat`/`PackFloat`
   helpers used throughout the specs to poke/peek packed FP32 bit patterns.
 - `RialUtil.scala` — small helper used by `InterpolationSpec` for the rial
@@ -290,10 +344,18 @@ the XS lookup kernel in two parts:
   acceptable). `BinarySearch` is kept and maintained in parallel purely as
   the comparison point for the repo's "energy-grid lookup: binary search vs.
   CAM-style parallel search" resource-usage study — it is not the pipeline's
-  search engine. A constructor parameter on `XSPipeline` will select between
-  the two (see `searchEngineGen` below) so the comparison can be run with
-  the exact same pipeline wrapped around either engine, rather than
-  maintaining two separate pipeline implementations.
+  search engine. A `useCAM: Boolean = true` constructor parameter (resolved
+  at Chisel elaboration time, i.e. a Scala `if`/`else` picking which concrete
+  module gets instantiated — not a runtime mux between two always-present
+  engines, so the unused one costs zero area) selects between the two, so
+  the comparison can be run with the exact same pipeline wrapped around
+  either engine rather than maintaining two separate pipeline
+  implementations. A more general `searchEngineGen: () => Module`-style
+  factory was considered and rejected: it only pays for itself across three
+  or more interchangeable variants, and the actual plan here is a fixed
+  two-way comparison (if CAM's resource usage doesn't hold up, the fallback
+  is a different method entirely, which likely wouldn't fit this same
+  result-bundle shape anyway — not a third option on this axis).
 - The rial-based `Interpolation` is used for the interpolation factor.
   Result shape is kept generic where it's cheap to do so (see `dataHigh`
   below), so swapping in `InterpolationWithHardFloat` later is a small
@@ -326,25 +388,16 @@ the XS lookup kernel in two parts:
   unchanged); gives a de facto common "lookup engine" result shape
   (`found`/`pos`/`data`/`dataHigh`) shared by both existing search engines
   without introducing an unused trait/interface layer.
-- **`XSPipeline`** (new, `src/main/scala/xs/XSPipeline.scala`) — the core
-  compute pipeline, parameterized by `n_nuclides`/`n_gridpoints`/`n_xs`/
-  `expW`/`sigW` and a `searchEngineGen` factory (defaults to `CAMSearch`,
-  the pipeline's actual search engine; switchable to `BinarySearch` via the
-  same parameter for the binary-search-vs-CAM comparison study — both
-  expose the same `found`/`pos`/`data`/`dataHigh` result shape via `BSRes`/
-  `CAMRes`, so the rest of the pipeline doesn't change when swapped).
-  Holds `n_nuclides` resident search-engine instances (one energy grid each)
-  and `n_nuclides` `SyncReadMem(n_gridpoints, Vec(n_xs, UInt(32.W)))` XS-data
-  memories (one row per gridpoint holding all reaction channels together, so
-  one read at `pos` and one at `pos+1` fetches everything needed for a
-  nuclide's whole channel loop). One `Interpolation` instance computes `f`
-  once per nuclide; a new `XSChannelMAC` block (built from the same
-  `rial.arith.AddFPGeneric`/`MultFPGeneric` primitives `Interpolation.scala`
-  already uses) computes `xs_interp = xs_high - f*(xs_high-xs_low)` and
-  accumulates `density[n] * xs_interp` into `n_xs` running registers — this
-  logic doesn't exist anywhere in the repo yet; it's the actual gap being
-  filled. `Decoupled` particle-energy input, `Decoupled` `Vec(n_xs)` result
-  output.
+- **`XSPipeline`** (new, `src/main/scala/xs/XSPipeline.scala`) — the final
+  multi-nuclide compute pipeline, extending `XSNuclideLookup` (see "Kernel
+  hardware modules" below, now implemented) from one nuclide to
+  `n_nuclides`: one `XSNuclideLookup` instance per nuclide, each with its
+  own resident search engine + `XSChannelData` (no reloading between
+  nuclides), with `XSChannelMAC`'s existing `accIn`/`accOut` streaming
+  already designed for exactly this — chain each nuclide's contribution
+  into the next's `accIn`, `accIn=0` for the first nuclide. Same
+  `Decoupled` particle-energy in / `Vec(n_xs)` result out shape as
+  `XSNuclideLookup`.
 - **`XSKernelAXI`** (new, `src/main/scala/xs/XSKernelAXI.scala`) — AXI-Lite
   wrapper mirroring `XSAXI.scala`'s register-map conventions (const/git-hash
   id regs, soft reset, `inQ`/`outQ` push/pop + start-feed trigger, MMIO load
@@ -400,16 +453,20 @@ bit more concretely:
 
 - Done: `dataHigh` added to `BSRes` (`BinarySearch`/`BinarySearchFP`) and to
   `CAMRes` (`CAMSearch`/`CAMSearchFP`/`CAMSearchFPNoSign`), each with
-  extended specs asserting it against the reference table.
+  extended specs asserting it against the reference table. `found` also
+  added to `CAMRes` (hardwired `true`), making it structurally match `BSRes`.
 - Done: `XSChannelData` (see "Kernel hardware modules" above), tested
   standalone — memory/addressing only, not yet wired to any search engine.
 - Done: `XSChannelMAC` (see "Kernel hardware modules" above), tested
   standalone with hand-fed inputs — not yet wired to `Interpolation` or
   `XSChannelData`.
-- Not started: `XSPipeline` (composing a search engine + `Interpolation` +
-  `XSChannelData` + `XSChannelMAC` for one nuclide, then `n_nuclides` of
-  them), `XSKernelAXI`, the `minixs` reference-function refactor, and the
-  pipeline-level tests.
+- Done: `XSNuclideLookup` (see "Kernel hardware modules" above) — the
+  single-nuclide mini-pipeline, wiring all of the above together for the
+  first time, verified against both `useCAM=true` and `useCAM=false`. Found
+  and fixed a real race condition along the way (see its module notes).
+- Not started: `XSPipeline` (extending `XSNuclideLookup` to `n_nuclides`,
+  chained via `XSChannelMAC`'s `accIn`/`accOut`), `XSKernelAXI`, the
+  `minixs` reference-function refactor, and the pipeline-level tests.
 - Building incrementally, one small/independently-testable piece at a time
   rather than all at once, each verified with `mill test`/`sbt test` before
   moving to the next.
