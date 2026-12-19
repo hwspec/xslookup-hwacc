@@ -1,3 +1,3 @@
-chiseltop=xs.XSAXI
+chiseltop=xs.XSNuclideLookupAXI
 testdir=gwtests
 tests=xs
