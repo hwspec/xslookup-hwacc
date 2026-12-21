@@ -342,19 +342,58 @@ the same on Ubuntu with Verilator.
   `chiseltop`/`HWMODULENAME`, exercised via `src/test/scala/xs/
   XSNuclideLookupAXISpec.scala` and `gwtests/tb_xs.py` (rewritten for this
   module). Confirmed passing through cocotb/Verilator simulation
-  (`make -f Makefile.gw xs`, default `useCAM=true` config) as of 2026-12-19;
-  `testhw` (real FPGA hardware) hasn't been run for it yet. Two bugs found
-  getting the cocotb test working, beyond the AXI wrapper one noted above:
-  (1) the test originally polled `inQCnt_r==0` to decide when a result was
-  ready — that only means the energy was *accepted* into the pipeline, not
-  that the multi-cycle search+interpolate+MAC path has *finished*; needed to
-  poll `outQCnt_r` instead (harmless for `XSAXI`/`CAMSearch`, whose near-zero
-  latency hides the distinction). (2) the Python reference math needed every
-  intermediate value forced to `numpy.float32` explicitly, not just the
-  inputs — Python's native `float` is always double precision, so computing
-  in double and rounding once at the end gives a close-but-not-bit-exact
-  answer against real FP32 hardware (the risk the "Next steps" section below
-  had already flagged in advance, before anyone had actually hit it).
+  (`make -f Makefile.gw xs`, default `useCAM=true` config) as of 2026-12-19,
+  and through `gwscript`'s `testhw` stage on real FPGA hardware (AMD Alveo
+  V80 w/ AVED) as of 2026-12-20 — bit-exact against the Python reference on
+  every (energy, channel) pair tested (`testhw` itself took 0.3s of a 1.6s
+  total `gwscript` run, i.e. just exercising an already-built/programmed
+  board). Two bugs found getting the cocotb test working, beyond the AXI
+  wrapper one noted above: (1) the test originally polled `inQCnt_r==0` to
+  decide when a result was ready — that only means the energy was *accepted*
+  into the pipeline, not that the multi-cycle search+interpolate+MAC path has
+  *finished*; needed to poll `outQCnt_r` instead (harmless for `XSAXI`/
+  `CAMSearch`, whose near-zero latency hides the distinction). (2) the Python
+  reference math needed every intermediate value forced to `numpy.float32`
+  explicitly, not just the inputs — Python's native `float` is always double
+  precision, so computing in double and rounding once at the end gives a
+  close-but-not-bit-exact answer against real FP32 hardware (the risk the
+  "Next steps" section below had already flagged in advance, before anyone
+  had actually hit it).
+
+  FPGA resource usage and timing for this build (default `useCAM=true`
+  config; the `useCAM=false` comparison run is still pending):
+
+  ```
+  Resource usage
+  --------------------------------------------------------------
+  Resource                       Used      Available      Util%
+  --------------------------------------------------------------
+  CLB LUTs                      29296        2574208       1.14
+  CLB Registers                 24145        5148416       0.47
+  Block RAM Tile                   12           3741       0.32
+  URAM                              0           1925       0.00
+  --------------------------------------------------------------
+
+  Timing
+  -----------------------------------------------------------------------------------------------
+  Path group (clock)                        Period ns   Freq MHz     WNS ns     WHS ns  ~Fmax MHz
+  -----------------------------------------------------------------------------------------------
+  clk_pl_0                                     10.000     100.00      5.763      0.028      236.0
+  clk_pl_2                                      4.000     250.00      0.129      0.028      258.3
+  clkout1_primitive                            10.000     100.00      0.391      0.036      104.1
+  -----------------------------------------------------------------------------------------------
+  ```
+
+  Tiny footprint against the V80's fabric (as expected for a single-nuclide
+  instance), and timing closes on all three clock domains — comfortably on
+  `clk_pl_0`/`clkout1_primitive`, but only barely on `clk_pl_2` (+0.129 ns
+  WNS against a 250 MHz target, ~258.3 MHz estimated Fmax) — worth watching
+  once a `BinarySearch` comparison run exists (its FSM/comparator path may
+  behave differently) and once `XSPipeline` replicates the search engine
+  `n_nuclides` times (only the search engine + `XSChannelData` are
+  replicated per nuclide in the planned design — `Interpolation` and
+  `XSChannelMAC` are shared/time-multiplexed, so they don't contribute to
+  this scaling).
 - `src/test/scala/xs/minixs.scala` is a pure-Scala reference model of the
   *complete* kernel (search + interpolate + per-channel accumulate across
   nuclides, with a known-good checksum), used today only as a standalone
