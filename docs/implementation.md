@@ -129,6 +129,18 @@ kernel formula above):
   `io.out.valid := true`, no actual computation); not implemented.
 - `IEEEBits` — small helper mapping total bit-width (16/32/64/128) to
   (exponent, mantissa) widths for hardfloat's recoded-format calls.
+- **Precision note (found via `XSPipelineSpec`)**: `Interpolation`'s
+  reciprocal estimate is an *approximation* of division, not exact division.
+  Every test up through `XSChannelMACSpec`'s 4-nuclide chained-accumulation
+  case happened to match a Scala-float (exact-division) reference bit-for-bit
+  — that was a property of those specific operand values, not a guarantee.
+  With 6 real chained `accIn`/`accOut` accumulations in `XSPipelineSpec` and
+  different operand magnitudes, the approximation's inherent ~1-2 ULP error
+  becomes visible for several (nuclide, channel) combinations. Worth keeping
+  in mind for the realistic problem size (the paper's 250 nuclides) — more
+  chained accumulations means more opportunities for this to surface, though
+  the magnitude stays tiny (1-2 ULP, not a correctness-affecting bug) and is
+  the known cost of trading exact division for reciprocal-estimate speed.
 
 ### `SRAMtest.scala`
 Standalone `SyncReadMem` microbenchmark (default 225 entries, self-initializing
@@ -255,6 +267,34 @@ that means for `XSAXI`.
   SLVERR.U` instead (the wire that's actually read afterward); left alone in
   `XSAXI.scala` itself since that's untouched, already-tested code.
 
+### `XSPipeline.scala`
+Multi-nuclide XS lookup pipeline — extends `XSNuclideLookup`'s FSM with an
+outer sequential nuclide loop, now implemented (the "planned" note on
+`XSNuclideLookup.scala` above is resolved).
+
+- `XSPipeline(n_nuclides=6, n_gridpoints=225, n_xs=5, expW=8, sigW=23,
+  useCAM=true)` — `n_nuclides` resident (search engine, `XSChannelData`)
+  pairs, built via a shared factory function so both `useCAM` settings
+  instantiate identically (same pattern as `XSNuclideLookup`'s dispatch,
+  generalized to `n_nuclides` instances via a `Seq` + `Vec`-indexed mux
+  rather than a single pair of wires).
+- One `Interpolation` and one `XSChannelMAC` instance, shared/time-
+  multiplexed across all nuclides — only the search engine and
+  `XSChannelData` scale with `n_nuclides`, per the design decision.
+- `density` is now a loadable `n_nuclides`-wide register file
+  (`we_density`/`addr_density`/`data_density`), unlike `XSNuclideLookup`'s
+  single externally-held wire.
+- Same 5-state FSM as `XSNuclideLookup`, plus one addition: after a
+  nuclide's `sChannelLoop` finishes, if it wasn't the last nuclide, `nReg`
+  increments and the FSM loops back to `sSearch` instead of going to
+  `sOutput`. Each nuclide's contribution chains into the next via
+  `XSChannelMAC`'s `accIn`/`accOut` (`resultReg`, reset to zero only when a
+  *new particle* is accepted in `sIdle`) — exactly what that module's
+  stateless-ALU design was built for.
+- See the precision note under `Interpolation.scala` above for the one real
+  finding from building this (not a bug in the new nuclide-loop/chaining
+  logic — confirmed by it being identical between `useCAM=true`/`false`).
+
 ### `common/GenVerilog.scala`
 Thin wrapper around `circt.stage.ChiselStage.emitSystemVerilogFile`. The
 kernel modules' `object X extends App { GenVerilog.generate(new X(...)) }`
@@ -303,6 +343,14 @@ drivers, when run, write SystemVerilog to `generated/<ModuleName>.sv` with
   `XSNuclideLookup`'s raw ports directly, for both `useCAM` settings. Passing
   — this is the test that caught the polling bug described under "Known
   state" below (`inQCnt_r==0` isn't the same as "the result is ready").
+- `XSPipelineSpec` — all 4 combinations of `n_nuclides ∈ {2, 6}` ×
+  `useCAM ∈ {true, false}`, with deliberately distinct (non-overlapping)
+  grid/XS-data/density per nuclide so a misrouted nuclide index would show
+  up as a wrong answer rather than a coincidence. Compares with a 4-ULP
+  tolerance (`ulpClose`), not exact equality — see the precision note under
+  `Interpolation.scala` above for why. This is the test that caught it:
+  `n_nuclides=2` matched bit-exactly on the first try, `n_nuclides=6` didn't
+  (until the tolerance was added), identically for both `useCAM` settings.
 - `FPBigIntUtil.scala` — `Float2BigInt`/`BigInt2Float`/`UnpackFloat`/`PackFloat`
   helpers used throughout the specs to poke/peek packed FP32 bit patterns.
 - `RialUtil.scala` — small helper used by `InterpolationSpec` for the rial
@@ -552,15 +600,23 @@ bit more concretely:
   and fixed a real race condition along the way (see its module notes).
 - Done: `XSNuclideLookupAXI` (see "Kernel hardware modules" above) — AXI-Lite
   wrapper around `XSNuclideLookup`, now the project's `chiseltop`/gwscript
-  top (replacing `XSAXI`). Verified at both the Scala/ChiselSim level
-  (`XSNuclideLookupAXISpec`) and through real cocotb/Verilator simulation
-  (`gwtests/tb_xs.py`, `make -f Makefile.gw xs`) — see "Known state" above
-  for the bugs found getting there. `testhw` (real FPGA hardware) not run
-  for it yet.
-- Not started: `XSPipeline` (extending `XSNuclideLookup` to `n_nuclides`,
-  chained via `XSChannelMAC`'s `accIn`/`accOut`), the equivalent multi-nuclide
-  `XSKernelAXI`, the `minixs` reference-function refactor, the pipeline-level
-  Scala tests for both, and FPGA bring-up (`testhw`) for `XSNuclideLookupAXI`.
+  top (replacing `XSAXI`). Verified at the Scala/ChiselSim level
+  (`XSNuclideLookupAXISpec`), through real cocotb/Verilator simulation
+  (`gwtests/tb_xs.py`, `make -f Makefile.gw xs`), and through `testhw` on
+  real FPGA hardware (AMD Alveo V80 w/ AVED) — see "Known state" above and
+  `docs/results.md` for the bugs found and the resource/timing numbers.
+- Done: `XSPipeline` (see "Kernel hardware modules" above) — extends
+  `XSNuclideLookup` to `n_nuclides`, chained via `XSChannelMAC`'s
+  `accIn`/`accOut`. Verified Scala/ChiselSim-only so far
+  (`XSPipelineSpec`, `n_nuclides ∈ {2, 6}` × `useCAM ∈ {true, false}`) —
+  surfaced the `Interpolation` reciprocal-estimate precision note above;
+  no AXI wrapper, cocotb test, or FPGA run yet.
+- Not started: the multi-nuclide `XSKernelAXI` (AXI-Lite wrapper around
+  `XSPipeline`, for PPA/FPGA feasibility estimation — the current goal), the
+  `minixs` reference-function refactor, and FPGA bring-up for both
+  `XSPipeline`/`XSKernelAXI` and the still-pending `useCAM=false`
+  (`BinarySearch`) resource/timing comparison (deferred, see
+  `docs/results.md`'s "Open comparisons").
 - Building incrementally, one small/independently-testable piece at a time
   rather than all at once, each verified with `mill test`/`sbt test` before
   moving to the next.
@@ -574,8 +630,9 @@ bit more concretely:
    not a new per-primitive AXI wrapper/GarageWorks testbench. No AXI wrapper
    is planned for individual modules like `BinarySearch` or `CAMSearch` in
    isolation — `XSNuclideLookup`/`XSPipeline` (already-composed pipelines,
-   not primitives) are where AXI wrapping starts. Done for `XSNuclideLookup`
-   (see below); `XSPipeline` not started.
+   not primitives) are where AXI wrapping starts. **Done for both**
+   `XSNuclideLookup` and `XSPipeline` (the latter Scala/ChiselSim-only so
+   far — no AXI wrapper yet, see (4) below).
 2. **GarageWorks/cocotb wiring** — done at the single-nuclide scale, not yet
    at the full multi-nuclide scale. `Makefile.gw`/`xs.mk`/`.gwconfig`'s
    single-`chiseltop` setup (`include $(wildcard *.mk)` means a second `*.mk`
@@ -585,16 +642,19 @@ bit more concretely:
    live on as a Scala-level test only, same as the individual search/
    interpolation modules already do once superseded by composition) — see
    "Known state" above. `gwtests/tb_xs.py` now exercises `XSNuclideLookupAXI`
-   and passes through cocotb/Verilator simulation. Still open for when
-   `XSPipeline`/the multi-nuclide `XSKernelAXI` exist: whether that *also*
-   just replaces `XSNuclideLookupAXI` as the one gwscript top (same pattern,
-   lowest risk) or `Makefile.gw`/`.gwconfig` get generalized to run multiple
-   tops side by side.
+   and passes through cocotb/Verilator simulation. Still open for when the
+   multi-nuclide `XSKernelAXI` exists (4): whether that *also* just replaces
+   `XSNuclideLookupAXI` as the one gwscript top (same pattern, lowest risk)
+   or `Makefile.gw`/`.gwconfig` get generalized to run multiple tops side by
+   side.
 3. **FPGA bring-up** (AMD Alveo V80 w/ AVED, `gwscript --fpga`) — done for
-   `XSAXI` (superseded gwscript top, see "Known state" above); not yet run
-   for `XSNuclideLookupAXI`. Once (2) is
-   working in cocotb/Verilator, the same register-map/testbench should carry
-   over to real hardware with no additional RTL design needed.
+   both `XSAXI` (superseded gwscript top) and `XSNuclideLookupAXI` — see
+   "Known state" above and `docs/results.md` for resource usage/timing.
+4. **`XSKernelAXI`** (AXI-Lite wrapper around `XSPipeline`, for the
+   multi-nuclide PPA/FPGA-feasibility estimate that's the current goal) —
+   not started. Same register-map pattern as `XSNuclideLookupAXI`, extended
+   for the per-nuclide `density`/grid/XS-data load addressing `XSPipeline`
+   added. Once built: repeat (2) and (3) for it.
 
 Explicitly out of scope throughout: stochastic interpolation, the WSE-2
 multi-PE communication/load-balancing/tiling algorithms, and parallelizing

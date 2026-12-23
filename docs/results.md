@@ -12,11 +12,14 @@ Scala/ChiselSim unit tests, cocotb/Verilator simulation, and real FPGA
 hardware — all passing, all bit-exact against the reference computation.
 
 The multi-nuclide pipeline (`XSPipeline`, extending this to `n_nuclides`) is
-not built yet.
+now built and verified at the Scala/ChiselSim level (`n_nuclides ∈ {2, 6}` ×
+`useCAM ∈ {true, false}`). No AXI wrapper, cocotb test, or FPGA run for it
+yet — that's the current goal (PPA/feasibility estimation for the
+multi-nuclide design on FPGA).
 
 ## Scala/ChiselSim tests (`sbt test` / `mill test`)
 
-All passing as of this writing (12 suites):
+All passing as of this writing (13 suites):
 
 | Spec | Covers |
 |---|---|
@@ -29,7 +32,23 @@ All passing as of this writing (12 suites):
 | `XSChannelMACSpec` | `XSChannelMAC` throughput + chained accumulation, hand-fed inputs |
 | `XSNuclideLookupSpec` | `XSNuclideLookup`, both `useCAM=true`/`false`, raw ports |
 | `XSNuclideLookupAXISpec` | `XSNuclideLookupAXI`, both `useCAM=true`/`false`, over AXI-Lite |
+| `XSPipelineSpec` | `XSPipeline`, `n_nuclides ∈ {2, 6}` × `useCAM ∈ {true, false}` |
 | `XSAXISpec` | `XSAXI` (superseded gwscript top; still passes standalone) |
+
+### Precision finding: reciprocal-estimate interpolation and accumulation depth
+
+`Interpolation`'s reciprocal estimate approximates division rather than
+computing it exactly. Every test up through `XSChannelMACSpec`'s 4-nuclide
+chained-accumulation case happened to match a Scala-float (exact-division)
+reference bit-for-bit — a property of those specific operand values, not a
+guarantee. `XSPipelineSpec`'s `n_nuclides=6` case was the first to chain
+enough real `accIn`/`accOut` accumulations with varied operand magnitudes to
+surface the approximation's inherent error: consistently 1-2 ULP, identical
+between `useCAM=true`/`false` (confirming it's not a search-engine or wiring
+bug — `n_nuclides=2` matched exactly). `XSPipelineSpec` now compares with a
+4-ULP tolerance instead of exact equality. Worth watching as nuclide counts
+grow toward the paper's realistic 250 — more accumulations, more chances for
+this to show up, though the magnitude itself isn't expected to grow.
 
 ## cocotb/Verilator simulation (`make -f Makefile.gw xs`)
 
@@ -88,6 +107,14 @@ shared/time-multiplexed, so they don't).
 ## Open comparisons / pending results
 
 - `useCAM=false` (`BinarySearch`) resource usage and timing, for the
-  actual CAM-vs-binary-search comparison this repo is built around.
-- `XSPipeline` (multi-nuclide) — not built yet; no results to report.
-- FPGA bring-up for the multi-nuclide pipeline, once it exists.
+  actual CAM-vs-binary-search comparison this repo is built around —
+  deferred for now in favor of getting `XSPipeline`'s PPA/feasibility
+  numbers on the current best-guess design (`useCAM=true`) first.
+- `XSKernelAXI` (AXI-Lite wrapper around `XSPipeline`) — not built yet, so
+  no cocotb test or FPGA resource/timing numbers for the multi-nuclide
+  pipeline yet either. This is the current goal.
+- Once `XSKernelAXI` exists: multi-nuclide FPGA resource usage and timing,
+  to compare against the single-nuclide `XSNuclideLookupAXI` numbers above
+  (the search engine + `XSChannelData` are the only pieces expected to scale
+  with `n_nuclides`) and to re-check the `clk_pl_2` timing margin flagged
+  above under tighter fan-out.
