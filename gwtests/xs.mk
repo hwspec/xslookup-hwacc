@@ -2,7 +2,7 @@
 # Repository-specific settings for gwtests/Makefile
 #
 
-HWMODULENAME=XSNuclideLookupAXI
+HWMODULENAME=XSKernelAXI
 BRIDGEBN=xs
 TOPNAME=wrapper
 SRCDIR = $(abspath ../generated/$(HWMODULENAME))
