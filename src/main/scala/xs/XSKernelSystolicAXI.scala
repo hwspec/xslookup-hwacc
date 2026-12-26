@@ -46,6 +46,7 @@ case class XSKernelSystolicAXIParams( // Note: do not put default value here
                                       outQCnt_r: Long,
                                       popOutQ_r: Long,
                                       startFeed_w: Long,
+                                      cycleCount_r: Long,
                                       fillDensity_w: Long,
                                       fillGrid_w: Long,
                                       fillXsData_w: Long,
@@ -71,6 +72,7 @@ object XSKernelSystolicAXIParams {
       outQCnt_r = 0x40,
       popOutQ_r = 0x50,
       startFeed_w = 0x60,
+      cycleCount_r = 0x70,
       fillDensity_w = 0x1000,
       fillGrid_w = 0x2000,
       fillXsData_w = 0x8000,
@@ -89,7 +91,17 @@ class XSKernelSystolicAXI(p: XSKernelSystolicAXIParams, debugprint: Boolean = fa
 
   override val S = IO(new AxiLite32IO())
 
-  val (cycles, wrap) = Counter(true.B, 1 << 16)
+  // 32-bit free-running cycle counter (since this module's own hardware
+  // reset, not soft_reset_rw) -- also used for every `debugprint` printf
+  // timestamp below. Exposed read-only at cycleCount_r so software can read
+  // it immediately before pushing the first particle of a batch and again
+  // immediately after the last result is drained, then subtract, to get an
+  // actual measured cycles/particle (throughput) number from real hardware.
+  // `debugprint`'s printf timestamps are simulation-only and don't exist on
+  // real silicon, so this register is the only way to get this on FPGA.
+  val cyclesReg = RegInit(0.U(32.W))
+  cyclesReg := cyclesReg + 1.U
+  val cycles = cyclesReg
 
   // soft reset handling logic for dut
   val softResetReg = RegInit(false.B)
@@ -318,6 +330,9 @@ class XSKernelSystolicAXI(p: XSKernelSystolicAXIParams, debugprint: Boolean = fa
       rstate := RState.COMPLETED
       if (debugprint) printf("%d: pop outQ: data=%x valid=%d\n", cycles,
         outQ.io.deq.bits, outQ.io.deq.valid)
+    }.elsewhen(araddr === p.cycleCount_r.U) {
+      rdataReg := cycles
+      rstate := RState.COMPLETED
     }.otherwise {
       if (debugprint) printf("%d: bad read req %d\n", cycles, araddr)
       // rrespReg := SLVERR.U // with this, the host can only read 0xffffffff for any addresses on AVED

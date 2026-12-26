@@ -103,7 +103,15 @@ class XSKernelSystolicAXISpec extends AnyFlatSpec with ChiselSim {
           grid0.head, grid0.last,
           grid0(10), grid0(10) + 3f, grid0(100) - 2f, grid0(n_gridpoints / 2) + 1f,
         )
+
+        // sanity-check the free-running cycle counter (cycleCount_r) added for
+        // real-hardware throughput measurement: it should simply keep
+        // advancing across the whole batch.
+        val cycleBefore = bfm.readVal(p.cycleCount_r)
         testEnergies.foreach(runOne)
+        val cycleAfter = bfm.readVal(p.cycleCount_r)
+        assert(cycleAfter > cycleBefore,
+          s"cycleCount_r should have advanced: before=$cycleBefore after=$cycleAfter")
       }
     }
   }

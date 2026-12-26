@@ -112,6 +112,14 @@ async def sim_xs(cocotb_dut):
         grid0[10], grid0[10] + 3, grid0[100] - 2, grid0[n_gridpoints // 2] + 1,
     ]
 
+    # cycleCount_r (currently only present on XSKernelSystolicAXI) is a
+    # free-running 32-bit cycle counter, read-before/read-after so we can
+    # report an actually-measured cycles/particle number from real hardware
+    # -- debugprint's printf timestamps are simulation-only and don't exist
+    # on real silicon, so this register is the only way to get this on FPGA.
+    has_cycle_counter = hasattr(dut.p, "cycleCount_r")
+    cycle_before = await dut.readWord(dut.p.cycleCount_r) if has_cycle_counter else None
+
     for e in energies:
         await dut.expectWord(dut.p.inQCnt_r, 0)
         await dut.writeWord(dut.p.pushInQ_w, float_to_word(e))
@@ -129,5 +137,19 @@ async def sim_xs(cocotb_dut):
             got = word_to_float(await dut.readWord(dut.p.popOutQ_r))
             dut.log.info(f"e={e} ch={ch} got={got} ref={ref[ch]}")
             assert ulp_close(got, ref[ch]), f"e={e} ch={ch} got={got} ref={ref[ch]}"
+
+    if has_cycle_counter:
+        cycle_after = await dut.readWord(dut.p.cycleCount_r)
+        # 32-bit free-running counter: handle the (here, unlikely) single
+        # wraparound case rather than report a bogus negative delta.
+        elapsed = (cycle_after - cycle_before) & 0xFFFFFFFF
+        dut.log.info(
+            f"cycleCount_r: before={cycle_before} after={cycle_after} "
+            f"elapsed={elapsed} cycles for {len(energies)} particles "
+            f"({elapsed / len(energies):.1f} cycles/particle, includes "
+            f"AXI-Lite push/poll/pop overhead -- see XSKernelSystolicAXI's "
+            f"module doc for why this register-map path is not a measurement "
+            f"of the dut's own 1-input/cycle throughput)"
+        )
 
     dut.log.info("Done!!\n")
