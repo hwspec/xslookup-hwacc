@@ -34,17 +34,22 @@ import common.GenVerilog
  * which is available at T=3 (its own fixed 3-cycle latency). `density` is
  * delayed to T=3 the same way. These three (f, xsLower/xsHigher, density)
  * are then fed to n_xs parallel XSChannelMAC instances (one per reaction
- * channel, each with accIn=0 -- single nuclide only, no cross-nuclide
- * accumulation chain here), whose own fixed 5-cycle latency produces the
- * final result at T=3+5=8.
+ * channel), each accumulating onto `io.accIn` (0 for a standalone single
+ * nuclide; the previous nuclide's contribution when chained -- see
+ * XSPipelineSystolic), whose own fixed 5-cycle latency produces the final
+ * result at T=3+5=8.
  *
  * No backpressure: this is a free-running pipeline (CAMSearch never stalls,
  * SyncReadMem/Interpolation/XSChannelMAC never stall), so `io.in.ready` is
  * hardwired true and `io.out.valid` is a shift register tracking
  * `io.in.valid`, independent of `io.out.ready`. Chaining multiple nuclide
- * stages together (the eventual systolic XSPipeline replacement) will need
- * FIFO buffering between stages, since nothing here can be told to pause --
- * left for the next step once this single stage is verified.
+ * stages together turns out *not* to need FIFO buffering between them
+ * (an earlier version of this comment assumed it would): since every
+ * stage's latency is fixed and nothing stalls, a downstream stage's
+ * `io.in.valid` can just be fed directly from the upstream stage's
+ * `io.out.valid`, with only the pass-through energy and the accumulator
+ * needing their own (plain register, no FIFO) delay matching. See
+ * XSPipelineSystolic for how chaining is actually done.
  */
 class XSNuclideLookupPipelined(n_gridpoints: Int = 225, n_xs: Int = 5,
                                 expW: Int = 8, sigW: Int = 23,
@@ -57,6 +62,7 @@ class XSNuclideLookupPipelined(n_gridpoints: Int = 225, n_xs: Int = 5,
     val out = Decoupled(Vec(n_xs, UInt(bw.W)))  // this nuclide's macro_xs contribution
 
     val density = Input(UInt(bw.W))             // this nuclide's density (held externally)
+    val accIn = Input(Vec(n_xs, UInt(bw.W)))    // running total from a previous nuclide, 0 if none
 
     // energy-grid load
     val we_grid = Input(Bool())
@@ -115,6 +121,11 @@ class XSNuclideLookupPipelined(n_gridpoints: Int = 225, n_xs: Int = 5,
   val rowLowAligned = xsdata.io.rowLow.map(x => delayN(x, alignDelay))
   val rowHighAligned = xsdata.io.rowHigh.map(x => delayN(x, alignDelay))
   val densityAligned = delayN(io.density, interpLatency)
+  // io.accIn follows the same "presented at T=0, delayed internally to meet
+  // f at T=3" convention as io.density, so a caller (XSPipelineSystolic)
+  // can feed the previous stage's io.out.bits straight into this stage's
+  // io.accIn with no extra delay of its own.
+  val accInAligned = (0 until n_xs).map(ch => delayN(io.accIn(ch), interpLatency))
 
   // ---- n_xs parallel channel MACs (the actual throughput fix) -----------------
   val macs = Seq.tabulate(n_xs) { ch =>
@@ -123,7 +134,7 @@ class XSNuclideLookupPipelined(n_gridpoints: Int = 225, n_xs: Int = 5,
     mac.io.xsLower := rowLowAligned(ch)
     mac.io.xsHigher := rowHighAligned(ch)
     mac.io.density := densityAligned
-    mac.io.accIn := 0.U // single nuclide only -- no accumulation chain here
+    mac.io.accIn := accInAligned(ch)
     mac
   }
 

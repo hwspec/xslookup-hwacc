@@ -54,6 +54,7 @@ class XSNuclideLookupPipelinedSpec extends AnyFlatSpec with ChiselSim {
       dut.io.we_xsdata.poke(false)
 
       dut.io.density.poke(Float2BigInt(density))
+      for (ch <- 0 until n_xs) { dut.io.accIn(ch).poke(0) }
       dut.io.out.ready.poke(true)
       dut.io.in.valid.poke(true)
 
