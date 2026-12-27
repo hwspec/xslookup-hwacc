@@ -104,14 +104,63 @@ class XSKernelSystolicAXISpec extends AnyFlatSpec with ChiselSim {
           grid0(10), grid0(10) + 3f, grid0(100) - 2f, grid0(n_gridpoints / 2) + 1f,
         )
 
-        // sanity-check the free-running cycle counter (cycleCount_r) added for
-        // real-hardware throughput measurement: it should simply keep
-        // advancing across the whole batch.
-        val cycleBefore = bfm.readVal(p.cycleCount_r)
         testEnergies.foreach(runOne)
-        val cycleAfter = bfm.readVal(p.cycleCount_r)
-        assert(cycleAfter > cycleBefore,
-          s"cycleCount_r should have advanced: before=$cycleBefore after=$cycleAfter")
+
+        // sanity-check elapsedCycles_r (hardware-only measurement, immune to
+        // AXI-Lite polling overhead -- see XSKernelSystolicAXI's own doc
+        // comment): after the last runOne() call, it should report
+        // something close to one particle's real pipeline latency
+        // (n_nuclides * XSNuclideLookupPipelined.totalLatency cycles),
+        // definitely not the thousands of cycles a naive free-running
+        // before/after AXI read would show.
+        val stageLatency = 8 // XSNuclideLookupPipelined.totalLatency: interpLatency(3) + macLatency(5)
+        val expectedLatency = n_nuclides * stageLatency
+        val elapsed = bfm.readVal(p.elapsedCycles_r)
+        assert(elapsed >= expectedLatency && elapsed < expectedLatency * 3,
+          s"elapsedCycles_r=$elapsed outside the expected ballpark of ~$expectedLatency cycles " +
+            s"(n_nuclides=$n_nuclides)")
+
+        // Burst test: push many particles back-to-back -- all pushInQ_w
+        // writes first, a single startFeed_w, no polling in between -- to
+        // actually exercise more than one particle in flight through this
+        // wrapper at once. Only safe now because of resultQ (see
+        // XSKernelSystolicAXI's own doc comment); before that fix, a
+        // completion arriving mid-drain of a previous one would have been
+        // silently dropped. elapsedCycles_r should land near
+        // "pipeline latency + N" for a true back-to-back burst, not
+        // "N x pipeline latency" (the one-at-a-time case above).
+        val nBurst = 100 // well under q_len/n_xs ~ 819 at the current default q_len=4096
+        val burstEnergies = Array.tabulate(nBurst) { i =>
+          grid0(5 + (i * 7) % (n_gridpoints - 10)) + (i % 4).toFloat
+        }
+
+        bfm.expectVal(p.inQCnt_r, 0)
+        for (e <- burstEnergies) {
+          bfm.writeVal(p.pushInQ_w, Float2BigInt(e))
+        }
+        bfm.expectVal(p.inQCnt_r, nBurst)
+        bfm.writeVal(p.startFeed_w, 1)
+
+        while (bfm.readVal(p.outQCnt_r) < nBurst * n_xs) {}
+
+        for (e <- burstEnergies) {
+          val ref = refMacroXs(n_nuclides, e)
+          for (ch <- 0 until n_xs) {
+            val got = BigInt2Float(bfm.readVal(p.popOutQ_r))
+            assert(ulpClose(got, ref(ch)),
+              s"burst n_nuclides=$n_nuclides e=$e channel=$ch dut=$got ref=${ref(ch)}")
+          }
+        }
+
+        val burstElapsed = bfm.readVal(p.elapsedCycles_r)
+        val oneAtATimeEquivalent = nBurst * expectedLatency
+        assert(burstElapsed < oneAtATimeEquivalent / 2,
+          s"burst elapsedCycles_r=$burstElapsed should be far below the one-at-a-time " +
+            s"equivalent of ~$oneAtATimeEquivalent cycles (N=$nBurst x latency=$expectedLatency) " +
+            s"-- that gap is the actual proof results were produced back-to-back, not serialized")
+        assert(burstElapsed <= expectedLatency + nBurst + 40,
+          s"burst elapsedCycles_r=$burstElapsed higher than the expected ballpark of " +
+            s"~${expectedLatency + nBurst} (latency + $nBurst back-to-back particles)")
       }
     }
   }

@@ -24,19 +24,54 @@ import chisel3.util._
  *
  * Throughput note: XSPipelineSystolic itself can accept a new particle and
  * emit a finished result every single cycle (see its own doc comment and
- * XSPipelineSystolicSpec), but *this* register-map, like XSKernelAXI's,
- * only tests it one particle at a time -- push one energy, poll until its
- * n_xs-word result is fully drained into outQ, then push the next. That is
- * a limitation of driving one word at a time over AXI-Lite + polling from
- * software, not of the underlying hardware; the hardware's actual 1/cycle
- * throughput is what XSPipelineSystolicSpec verifies directly. This also
- * matters structurally: XSPipelineSystolic (like XSNuclideLookupPipelined)
- * has no backpressure -- `io.out.valid` is a fixed-latency pulse
- * independent of `io.out.ready`, so a result arriving while this wrapper is
- * still draining a previous one into outQ would simply be lost. The
- * single-outstanding-particle usage pattern above avoids that; it is not
- * safe to push a second particle before the first one's result has been
- * fully popped via popOutQ_r.
+ * XSPipelineSystolicSpec) -- that part of this design was never the
+ * bottleneck. What *this* wrapper adds is a `resultQ` FIFO of pending
+ * `Vec(n_xs)` result vectors (depth `q_len`, same as `inQ`) sitting between
+ * `dut.io.out` and the word-at-a-time `outQ` drain: `dut.io.out.valid`
+ * enqueues into `resultQ` unconditionally (XSPipelineSystolic has no
+ * backpressure -- `io.out.valid` is a fixed-latency pulse independent of
+ * `io.out.ready` -- so capturing every one of them, not just the first
+ * before the previous finishes draining, is what makes burst feeding safe).
+ * That decouples "the dut produced a result" from "a word of it has been
+ * drained into outQ", so a whole burst can be pushed back-to-back (many
+ * `pushInQ_w` writes, then one `startFeed_w` -- the hardware already
+ * auto-feeds `inQ` to the dut at full rate once armed, no change needed
+ * there) without any result being dropped, even though draining `n_xs`
+ * words into a 1-word-wide `outQ` still takes `n_xs` cycles per particle on
+ * average once `resultQ` itself is kept busy draining. `inQ`/`resultQ` can
+ * each hold `q_len` particles, but with the "push all, poll until every
+ * word is ready, then drain all" host usage pattern this repo's tests use,
+ * `outQ` -- which must hold every pushed particle's full `n_xs`-word result
+ * simultaneously under that pattern -- is the binding constraint: max burst
+ * size is `q_len / n_xs`, not `q_len` (see `q_len`'s own comment above for
+ * the actual number at the current default). Interleaving draining instead
+ * (popping as results appear, rather than waiting for the full count) would
+ * decouple `outQ`'s needed depth from total burst size, but isn't what the
+ * current host-side test code does. A burst larger than `q_len / n_xs`
+ * particles, or indefinitely sustained (not bursty) 1/cycle throughput,
+ * would still overflow -- that's a physical limit of draining `n_xs`
+ * result words through one 32-bit
+ * AXI-Lite register, not fixable by deeper buffering alone; see
+ * docs/design-space.md for that larger discussion. This wrapper also still
+ * supports the original one-particle-at-a-time usage pattern (push, poll,
+ * pop, repeat) -- it is just no longer the *only* safe pattern.
+ *
+ * elapsedCycles_r: measuring real achieved latency/throughput on actual FPGA
+ * hardware needs care. A naive free-running cycle counter, read once before
+ * and once after a push/poll/pop sequence, measures the AXI-Lite round trip
+ * (host/PCIe/driver latency per register access), not the DUT -- on a real
+ * board this was observed to be ~240x the equivalent cocotb/Verilator number
+ * (tens of thousands of cycles per particle vs. tens), because every
+ * `readWord`/`writeWord` is a real round trip, unlike in simulation where
+ * it's free. elapsedCycles_r instead measures only from the DUT's own
+ * perspective: it (re-)arms on every startFeed_w write, counts cycles while
+ * armed, and freezes -- stops incrementing -- the instant every particle fed
+ * since that arm has both been accepted by and produced a result from
+ * `dut` (tracked via `dut.io.in`/`dut.io.out`'s own valid/ready signals, not
+ * via software polling). Any AXI-Lite traffic that happens afterwards (e.g.
+ * polling outQCnt_r, popping results) is invisible to it. With the current
+ * single-outstanding-particle usage pattern, this measures one particle's
+ * real pipeline latency per startFeed_w call.
  */
 case class XSKernelSystolicAXIParams( // Note: do not put default value here
                                       soft_reset_rw: Long,
@@ -46,7 +81,7 @@ case class XSKernelSystolicAXIParams( // Note: do not put default value here
                                       outQCnt_r: Long,
                                       popOutQ_r: Long,
                                       startFeed_w: Long,
-                                      cycleCount_r: Long,
+                                      elapsedCycles_r: Long,
                                       fillDensity_w: Long,
                                       fillGrid_w: Long,
                                       fillXsData_w: Long,
@@ -72,7 +107,7 @@ object XSKernelSystolicAXIParams {
       outQCnt_r = 0x40,
       popOutQ_r = 0x50,
       startFeed_w = 0x60,
-      cycleCount_r = 0x70,
+      elapsedCycles_r = 0x70,
       fillDensity_w = 0x1000,
       fillGrid_w = 0x2000,
       fillXsData_w = 0x8000,
@@ -80,7 +115,17 @@ object XSKernelSystolicAXIParams {
       n_nuclides = 6,
       n_gridpoints = 225,
       n_xs = 5,
-      q_len = 256,
+      // Shared depth for inQ/resultQ/outQ (see this module's own doc comment
+      // on resultQ). With the "push N, poll until N*n_xs words are ready,
+      // then drain all N*n_xs" host pattern (unchanged, still used by
+      // XSKernelSystolicAXISpec and gwtests/tb_xs.py), outQ -- not inQ/
+      // resultQ -- is the binding constraint on max burst size, since it
+      // must hold every pushed particle's full n_xs-word result
+      // simultaneously: max burst N_max = q_len / n_xs. At the default
+      // n_xs=5, 4096 gives N_max ~ 819 particles/burst (vs. 51 at the
+      // previous q_len=256), for ~16x more BRAM (cheap at this scale -- see
+      // docs/results.md for the measured resource cost).
+      q_len = 4096,
     )
 }
 
@@ -92,13 +137,11 @@ class XSKernelSystolicAXI(p: XSKernelSystolicAXIParams, debugprint: Boolean = fa
   override val S = IO(new AxiLite32IO())
 
   // 32-bit free-running cycle counter (since this module's own hardware
-  // reset, not soft_reset_rw) -- also used for every `debugprint` printf
-  // timestamp below. Exposed read-only at cycleCount_r so software can read
-  // it immediately before pushing the first particle of a batch and again
-  // immediately after the last result is drained, then subtract, to get an
-  // actual measured cycles/particle (throughput) number from real hardware.
-  // `debugprint`'s printf timestamps are simulation-only and don't exist on
-  // real silicon, so this register is the only way to get this on FPGA.
+  // reset, not soft_reset_rw), used only for `debugprint` printf timestamps
+  // below. NOT exposed over AXI: reading it before/after a host-driven
+  // push/poll/pop sequence measures AXI-Lite round-trip latency, not the
+  // DUT's own cycles -- see elapsedCycles_r below for the register that
+  // actually answers "how many cycles did the DUT take".
   val cyclesReg = RegInit(0.U(32.W))
   cyclesReg := cyclesReg + 1.U
   val cycles = cyclesReg
@@ -115,7 +158,8 @@ class XSKernelSystolicAXI(p: XSKernelSystolicAXIParams, debugprint: Boolean = fa
   }
   val combinedReset = (softResetReg || reset.asBool)
 
-  val (dut, inQ, outQ, inEnableReg) = withReset(combinedReset) {
+  val (dut, inQ, outQ, inEnableReg, elapsedCyclesReg, measuredAcceptedReg, measuredCompletedReg, measuringReg) =
+    withReset(combinedReset) {
     val dut = withReset(combinedReset) {
       Module(new XSPipelineSystolic(
         n_nuclides = p.n_nuclides, n_gridpoints = p.n_gridpoints, n_xs = p.n_xs,
@@ -158,23 +202,91 @@ class XSKernelSystolicAXI(p: XSKernelSystolicAXIParams, debugprint: Boolean = fa
       if (debugprint) printf("%d : inQ gets empty; stop feeding\n", cycles)
     }
 
-    // drain one completed particle's Vec(n_xs) result into outQ, one word
-    // per cycle (a Queue can only accept one enqueue per cycle). Always
-    // capture on io.out.valid, regardless of drainingReg -- XSPipelineSystolic
-    // has no backpressure (see module doc above), so this wrapper's
-    // single-outstanding-particle usage pattern, not this capture logic, is
-    // what keeps results from being dropped.
+    // ---- elapsedCycles_r: hardware-only elapsed-cycle measurement ----------
+    // Driven entirely by the DUT's own in/out fire signals, not by when
+    // software happens to poll it -- unlike a plain free-running counter
+    // read before/after over AXI-Lite (tried first; see git history), this
+    // cannot be contaminated by host/PCIe round-trip latency from the
+    // intervening outQCnt_r/popOutQ_r polling, because it stops counting
+    // the moment the DUT itself finishes, before software even notices.
+    //
+    // Re-armed on every startFeed_w write (see the write path below):
+    // starts at 0 and increments every cycle while `measuringReg` is set,
+    // counts each particle accepted (dut.io.in fires) and completed
+    // (dut.io.out.valid fires) since that arm, and freezes (stops
+    // incrementing) once inEnableReg has gone low (host has nothing left
+    // queued for this feed) and every accepted particle has also completed.
+    // With the current one-particle-at-a-time usage pattern (see this
+    // module's own doc comment), that means one measurement window per
+    // particle, so elapsedCycles_r after a particle finishes reports that
+    // single particle's real pipeline latency (expected: n_nuclides *
+    // XSNuclideLookupPipelined.totalLatency cycles) -- not an AXI-Lite round
+    // trip. Edge case, not hit by this usage pattern: if a startFeed_w
+    // arms the counter while inQ is already empty (nothing to feed),
+    // `measuredAcceptedReg` stays 0 and the `=/= 0.U` guard below prevents a
+    // spurious immediate freeze, so the counter free-runs until the next
+    // startFeed_w re-arms it.
+    val elapsedCyclesReg = RegInit(0.U(32.W))
+    val measuredAcceptedReg = RegInit(0.U(32.W))
+    val measuredCompletedReg = RegInit(0.U(32.W))
+    val measuringReg = RegInit(false.B)
+
+    val dutInFire = dut.io.in.valid && dut.io.in.ready
+    when(measuringReg) {
+      elapsedCyclesReg := elapsedCyclesReg + 1.U
+      when(dutInFire) {
+        measuredAcceptedReg := measuredAcceptedReg + 1.U
+      }
+      when(dut.io.out.valid) {
+        measuredCompletedReg := measuredCompletedReg + 1.U
+      }
+      // dutInFire can only be true while inEnableReg is true (dut.io.in.valid
+      // is gated by it), so "!inEnableReg" here already implies no particle
+      // is being accepted this cycle -- compare against the *next* accepted/
+      // completed counts (computed combinationally above) so a completion
+      // landing on this very cycle freezes immediately, instead of one
+      // cycle late from comparing stale pre-increment register values.
+      val acceptedNext = measuredAcceptedReg + Mux(dutInFire, 1.U, 0.U)
+      val completedNext = measuredCompletedReg + Mux(dut.io.out.valid, 1.U, 0.U)
+      when(!inEnableReg && (acceptedNext =/= 0.U) && (completedNext === acceptedNext)) {
+        measuringReg := false.B
+      }
+    }
+
+    // resultQ: a FIFO of pending Vec(n_xs) result vectors, depth q_len (same
+    // as inQ) -- see this module's own doc comment above for why this
+    // exists (it's what makes burst feeding, not just one-at-a-time, safe).
+    // Every dut.io.out.valid fire enqueues unconditionally: XSPipelineSystolic
+    // has no backpressure, so capturing every completion here -- not just
+    // the first one before the previous finishes draining -- is what
+    // prevents a burst's later results from being silently dropped.
+    val resultQ = Module(new Queue(Vec(p.n_xs, UInt(bw.W)), p.q_len))
+    resultQ.io.enq.valid := dut.io.out.valid
+    resultQ.io.enq.bits := dut.io.out.bits
+    dut.io.out.ready := resultQ.io.enq.ready // vestigial: XSPipelineSystolic ignores it
+    if (debugprint) {
+      when(dut.io.out.valid && !resultQ.io.enq.ready) {
+        printf("%d: resultQ overflow -- a particle result was just dropped " +
+          "(burst exceeded q_len=%d particles)\n", cycles, p.q_len.U)
+      }
+    }
+
+    // drain one queued result's Vec(n_xs) words into outQ, one word per
+    // cycle (a Queue can only accept one enqueue per cycle) -- unchanged
+    // from before, just now fed from resultQ instead of directly from
+    // dut.io.out, so a second (or third, ...) completed result queues up
+    // behind this one instead of overwriting/dropping it.
     val resultCaptureReg = Reg(Vec(p.n_xs, UInt(bw.W)))
     val drainIdxReg = RegInit(0.U(log2Ceil(p.n_xs + 1).W))
     val drainingReg = RegInit(false.B)
 
-    dut.io.out.ready := !drainingReg // vestigial: XSPipelineSystolic ignores it
+    resultQ.io.deq.ready := !drainingReg
 
-    when(!drainingReg && dut.io.out.valid) {
-      resultCaptureReg := dut.io.out.bits
+    when(!drainingReg && resultQ.io.deq.valid) {
+      resultCaptureReg := resultQ.io.deq.bits
       drainIdxReg := 0.U
       drainingReg := true.B
-      if (debugprint) printf("%d: particle result captured, draining\n", cycles)
+      if (debugprint) printf("%d: particle result dequeued from resultQ, draining\n", cycles)
     }.elsewhen(drainingReg) {
       outQ.io.enq.valid := true.B
       outQ.io.enq.bits := resultCaptureReg(drainIdxReg)
@@ -186,7 +298,7 @@ class XSKernelSystolicAXI(p: XSKernelSystolicAXIParams, debugprint: Boolean = fa
       }
     }
 
-    (dut, inQ, outQ, inEnableReg)
+    (dut, inQ, outQ, inEnableReg, elapsedCyclesReg, measuredAcceptedReg, measuredCompletedReg, measuringReg)
   }
 
   // -----------------------------
@@ -239,6 +351,13 @@ class XSKernelSystolicAXI(p: XSKernelSystolicAXIParams, debugprint: Boolean = fa
       if (debugprint) printf("%d: pushInQ %x\n", cycles, wHoldDataReg)
     }.elsewhen(a === p.startFeed_w.U) {
       inEnableReg := true.B
+      // (re-)arm the elapsedCycles_r measurement window -- see its own
+      // comment above for why this is tied to startFeed_w rather than a
+      // separate trigger.
+      elapsedCyclesReg := 0.U
+      measuredAcceptedReg := 0.U
+      measuredCompletedReg := 0.U
+      measuringReg := true.B
       if (debugprint) printf("%d: start feeding\n", cycles)
     }.elsewhen(a >= p.fillDensity_w.U && a < (p.fillDensity_w + p.n_nuclides * 4).U) {
       val offset = (a - p.fillDensity_w.U) >> 2.U
@@ -330,8 +449,8 @@ class XSKernelSystolicAXI(p: XSKernelSystolicAXIParams, debugprint: Boolean = fa
       rstate := RState.COMPLETED
       if (debugprint) printf("%d: pop outQ: data=%x valid=%d\n", cycles,
         outQ.io.deq.bits, outQ.io.deq.valid)
-    }.elsewhen(araddr === p.cycleCount_r.U) {
-      rdataReg := cycles
+    }.elsewhen(araddr === p.elapsedCycles_r.U) {
+      rdataReg := elapsedCyclesReg
       rstate := RState.COMPLETED
     }.otherwise {
       if (debugprint) printf("%d: bad read req %d\n", cycles, araddr)

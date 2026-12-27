@@ -112,13 +112,20 @@ async def sim_xs(cocotb_dut):
         grid0[10], grid0[10] + 3, grid0[100] - 2, grid0[n_gridpoints // 2] + 1,
     ]
 
-    # cycleCount_r (currently only present on XSKernelSystolicAXI) is a
-    # free-running 32-bit cycle counter, read-before/read-after so we can
-    # report an actually-measured cycles/particle number from real hardware
-    # -- debugprint's printf timestamps are simulation-only and don't exist
-    # on real silicon, so this register is the only way to get this on FPGA.
-    has_cycle_counter = hasattr(dut.p, "cycleCount_r")
-    cycle_before = await dut.readWord(dut.p.cycleCount_r) if has_cycle_counter else None
+    # elapsedCycles_r (currently only present on XSKernelSystolicAXI) is a
+    # hardware-only elapsed-cycle measurement: it (re-)arms on every
+    # startFeed_w write and freezes the instant the dut itself finishes
+    # (tracked via the dut's own in/out valid/ready signals), so it is
+    # immune to AXI-Lite polling overhead -- unlike a plain free-running
+    # counter read before/after a push/poll/pop sequence, which was found to
+    # measure host/PCIe round-trip latency instead (observed ~240x higher on
+    # real FPGA hardware than the equivalent cocotb/Verilator number; see
+    # XSKernelSystolicAXI's own doc comment for the full story). With the
+    # one-particle-at-a-time usage pattern below (one startFeed_w per
+    # particle), each reading is that single particle's own real pipeline
+    # latency, not an aggregate.
+    has_elapsed_cycles = hasattr(dut.p, "elapsedCycles_r")
+    elapsed_cycles_per_particle = []
 
     for e in energies:
         await dut.expectWord(dut.p.inQCnt_r, 0)
@@ -132,24 +139,62 @@ async def sim_xs(cocotb_dut):
         while await dut.readWord(dut.p.outQCnt_r) < n_xs:
             pass
 
+        if has_elapsed_cycles:
+            elapsed_cycles_per_particle.append(await dut.readWord(dut.p.elapsedCycles_r))
+
         ref = ref_macro_xs(n_nuclides, grids, xs_datas, densities, e, n_xs)
         for ch in range(n_xs):
             got = word_to_float(await dut.readWord(dut.p.popOutQ_r))
             dut.log.info(f"e={e} ch={ch} got={got} ref={ref[ch]}")
             assert ulp_close(got, ref[ch]), f"e={e} ch={ch} got={got} ref={ref[ch]}"
 
-    if has_cycle_counter:
-        cycle_after = await dut.readWord(dut.p.cycleCount_r)
-        # 32-bit free-running counter: handle the (here, unlikely) single
-        # wraparound case rather than report a bogus negative delta.
-        elapsed = (cycle_after - cycle_before) & 0xFFFFFFFF
+    if has_elapsed_cycles:
         dut.log.info(
-            f"cycleCount_r: before={cycle_before} after={cycle_after} "
-            f"elapsed={elapsed} cycles for {len(energies)} particles "
-            f"({elapsed / len(energies):.1f} cycles/particle, includes "
-            f"AXI-Lite push/poll/pop overhead -- see XSKernelSystolicAXI's "
-            f"module doc for why this register-map path is not a measurement "
-            f"of the dut's own 1-input/cycle throughput)"
+            f"elapsedCycles_r per particle (hardware-measured, excludes AXI-Lite "
+            f"overhead): {elapsed_cycles_per_particle} "
+            f"(min={min(elapsed_cycles_per_particle)} "
+            f"max={max(elapsed_cycles_per_particle)} "
+            f"avg={sum(elapsed_cycles_per_particle) / len(elapsed_cycles_per_particle):.1f})"
+        )
+
+    # Burst test (XSKernelSystolicAXI only, guarded by elapsedCycles_r/resultQ
+    # support -- see that module's own doc comment): push many particles
+    # back-to-back, no polling in between, then poll/pop once at the end.
+    # Only safe since resultQ was added -- before that, a result completing
+    # while a previous one was still draining would have been silently
+    # dropped. elapsedCycles_r here should land near "pipeline latency + N",
+    # not "N x pipeline latency" (the one-particle-at-a-time case above),
+    # which is the actual proof this ran back-to-back on real hardware.
+    if has_elapsed_cycles:
+        n_burst = 100  # well under q_len/n_xs ~ 819 at the current default q_len=4096
+        burst_energies = [grid0[5 + (i * 7) % (n_gridpoints - 10)] + f32(i % 4) for i in range(n_burst)]
+
+        await dut.expectWord(dut.p.inQCnt_r, 0)
+        for e in burst_energies:
+            await dut.writeWord(dut.p.pushInQ_w, float_to_word(e))
+        await dut.expectWord(dut.p.inQCnt_r, n_burst)
+        await dut.writeWord(dut.p.startFeed_w, 1)
+
+        while await dut.readWord(dut.p.outQCnt_r) < n_burst * n_xs:
+            pass
+
+        burst_elapsed = await dut.readWord(dut.p.elapsedCycles_r)
+
+        for e in burst_energies:
+            ref = ref_macro_xs(n_nuclides, grids, xs_datas, densities, e, n_xs)
+            for ch in range(n_xs):
+                got = word_to_float(await dut.readWord(dut.p.popOutQ_r))
+                assert ulp_close(got, ref[ch]), f"burst e={e} ch={ch} got={got} ref={ref[ch]}"
+
+        one_at_a_time_equivalent = n_burst * (sum(elapsed_cycles_per_particle) / len(elapsed_cycles_per_particle))
+        dut.log.info(
+            f"burst test: {n_burst} particles pushed back-to-back, zero drops, "
+            f"elapsedCycles_r={burst_elapsed} cycles (one-at-a-time equivalent would "
+            f"be ~{one_at_a_time_equivalent:.0f} cycles)"
+        )
+        assert burst_elapsed < one_at_a_time_equivalent / 2, (
+            f"burst elapsedCycles_r={burst_elapsed} should be far below the "
+            f"one-at-a-time equivalent of ~{one_at_a_time_equivalent:.0f} cycles"
         )
 
     dut.log.info("Done!!\n")
