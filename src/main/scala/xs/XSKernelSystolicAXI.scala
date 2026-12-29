@@ -121,11 +121,16 @@ object XSKernelSystolicAXIParams {
       // XSKernelSystolicAXISpec and gwtests/tb_xs.py), outQ -- not inQ/
       // resultQ -- is the binding constraint on max burst size, since it
       // must hold every pushed particle's full n_xs-word result
-      // simultaneously: max burst N_max = q_len / n_xs. At the default
-      // n_xs=5, 4096 gives N_max ~ 819 particles/burst (vs. 51 at the
-      // previous q_len=256), for ~16x more BRAM (cheap at this scale -- see
-      // docs/results.md for the measured resource cost).
-      q_len = 4096,
+      // simultaneously: max burst N_max = q_len / n_xs, ~51 particles/burst
+      // at the current default n_xs=5. Briefly bumped to 4096 (~819
+      // particles/burst) to demonstrate larger bursts; reverted back to 256
+      // -- that experiment found the deeper buffers cost ~16x more BRAM for
+      // negligible real benefit (resource usage and clkout1_primitive timing
+      // both moved only marginally, see docs/results.md), and the unrelated
+      // real-hardware build failure under investigation at the time made it
+      // worth reducing variables rather than keeping an unproven change in
+      // place.
+      q_len = 256,
     )
 }
 

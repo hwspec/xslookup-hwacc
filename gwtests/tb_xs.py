@@ -166,7 +166,7 @@ async def sim_xs(cocotb_dut):
     # not "N x pipeline latency" (the one-particle-at-a-time case above),
     # which is the actual proof this ran back-to-back on real hardware.
     if has_elapsed_cycles:
-        n_burst = 100  # well under q_len/n_xs ~ 819 at the current default q_len=4096
+        n_burst = 30  # well under q_len/n_xs ~ 51 at the current default q_len=256
         burst_energies = [grid0[5 + (i * 7) % (n_gridpoints - 10)] + f32(i % 4) for i in range(n_burst)]
 
         await dut.expectWord(dut.p.inQCnt_r, 0)

@@ -129,7 +129,7 @@ class XSKernelSystolicAXISpec extends AnyFlatSpec with ChiselSim {
         // silently dropped. elapsedCycles_r should land near
         // "pipeline latency + N" for a true back-to-back burst, not
         // "N x pipeline latency" (the one-at-a-time case above).
-        val nBurst = 100 // well under q_len/n_xs ~ 819 at the current default q_len=4096
+        val nBurst = 30 // well under q_len/n_xs ~ 51 at the current default q_len=256
         val burstEnergies = Array.tabulate(nBurst) { i =>
           grid0(5 + (i * 7) % (n_gridpoints - 10)) + (i % 4).toFloat
         }
