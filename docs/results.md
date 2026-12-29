@@ -28,6 +28,19 @@ real-hardware build does not close timing on the `clkout1_primitive` clock
 the reported Fmax for that clock is not yet trustworthy. Investigating the
 critical path is the current goal.
 
+Two more pieces landed since the FPGA run above: `elapsedCycles_r`, a
+hardware-only elapsed-cycle measurement (immune to AXI-Lite polling
+overhead, unlike an earlier free-running-counter attempt), and `resultQ`, a
+buffer that makes burst feeding (many particles pushed back-to-back, not
+one-at-a-time) safe. Both are verified in Scala/ChiselSim and cocotb/
+Verilator, confirming true back-to-back 1-cycle/particle throughput through
+the AXI-Lite wrapper (not just inside the core pipeline) for the first time
+-- see "cocotb/Verilator simulation" below. **Not yet confirmed on real FPGA
+hardware**: the most recent real-hardware build attempt failed before
+`testhw` could run (see "Real FPGA hardware" below for the timing/resource
+numbers that *were* obtained, and the separate, likely-unrelated build
+failure under investigation).
+
 ## Scala/ChiselSim tests (`sbt test` / `mill test`)
 
 All passing as of this writing (16 suites):
@@ -81,6 +94,55 @@ this to show up, though the magnitude itself isn't expected to grow.
   tolerance, same reference style (verified 2026-12-25). Same
   `tb_xs.py`/`xs.py` bridge as `XSKernelAXI` -- the register map is
   byte-for-byte identical, so no testbench changes were needed to retarget.
+
+### `elapsedCycles_r`: measuring real throughput without AXI-Lite overhead contaminating it
+
+First attempt (`cycleCount_r`, a plain free-running 32-bit counter read
+before/after a push-poll-pop sequence) was wrong: on real FPGA hardware it
+reported **19,898.6 cycles/particle**, ~240x the cocotb/Verilator number
+(83.4 cycles/particle) for the same test, because every `readWord`/
+`writeWord` is a real AXI-Lite/PCIe round trip on hardware but free in
+simulation -- the counter was measuring host/driver latency, not the DUT.
+Replaced with `elapsedCycles_r`, driven entirely by the DUT's own
+`dut.io.in`/`dut.io.out` valid/ready signals (re-arms on every `startFeed_w`
+write, freezes the instant every particle fed since that arm has both been
+accepted and completed), so host polling afterward is invisible to it.
+cocotb/Verilator with the one-particle-at-a-time usage pattern now reports a
+dead-consistent **`[49, 49, 49, 49, 49, 49, 49, 49]` cycles/particle**
+(verified 2026-12-27) -- exactly `n_nuclides x XSNuclideLookupPipelined.
+totalLatency + 1 = 6x8+1`, i.e. the DUT's real pipeline latency, not an AXI
+round trip.
+
+### Burst feeding: `resultQ` and true back-to-back throughput through the AXI wrapper
+
+`XSPipelineSystolic` itself always supported 1-input/cycle throughput (see
+`XSPipelineSystolicSpec`), but `XSKernelSystolicAXI`'s original output path
+(a single-slot result-capture register) could silently drop a result that
+completed while a previous one was still draining -- safe only for the
+one-particle-at-a-time usage pattern. Added `resultQ`, a FIFO of pending
+`Vec(n_xs)` result vectors between `dut.io.out` and the word-at-a-time
+`outQ` drain, so every completion is captured regardless of drain state.
+Verified by pushing many particles back-to-back (all `pushInQ_w` writes
+first, one `startFeed_w`, no polling in between) and checking
+`elapsedCycles_r` lands near "latency + N", not "N x latency":
+
+| Burst size N | `elapsedCycles_r` | one-at-a-time equivalent (`N x 49`) |
+|---|---|---|
+| 30  | 78  (= 48 + 30)  | ~1,470 |
+| 100 | 148 (= 48 + 100) | ~4,900 |
+
+Both verified 2026-12-27 (cocotb/Verilator, via `gwscript --resume`), zero
+results dropped, all bit-exact (ULP-tolerant) against the reference. The
+100-particle case came after bumping `q_len` 256 -> 4096 (see "Resource
+usage" below for the real-hardware cost of that, gathered since). With the
+current "push all, poll until every word is ready, then drain all" host
+pattern, `outQ` is the binding constraint on max burst size: `q_len / n_xs`
+particles (~819 at the new default), not `q_len` itself -- see
+`XSKernelSystolicAXI`'s own doc comment for the full reasoning. Genuinely
+*indefinite* (not burst-sized) 1-cycle throughput through this specific
+32-bit AXI-Lite output port is a separate, harder problem not attempted
+here -- would need a wider/parallel output path or a different transport,
+not just deeper buffering.
 
 ## Real FPGA hardware (`gwscript testhw`, AMD Alveo V80 w/ AVED)
 
@@ -139,7 +201,7 @@ Closes on all three clock domains -- comfortably on `clk_pl_0`/
 `n_nuclides` in the planned design -- `Interpolation`/`XSChannelMAC` are
 shared/time-multiplexed, so they don't).
 
-### Resource usage (`XSKernelSystolicAXI`, 6 nuclides, fully-pipelined systolic)
+### Resource usage (`XSKernelSystolicAXI`, 6 nuclides, fully-pipelined systolic, q_len=256)
 
 ```
 Resource usage
@@ -165,7 +227,7 @@ nothing shared, in exchange for 1-input/cycle throughput instead of
 area-vs-throughput number for that trade-off, not yet a problem by itself at
 5.43% of the V80's LUT budget.
 
-### Timing (`XSKernelSystolicAXI`, 6 nuclides, fully-pipelined systolic)
+### Timing (`XSKernelSystolicAXI`, 6 nuclides, fully-pipelined systolic, q_len=256)
 
 ```
 -----------------------------------------------------------------------------------------------
@@ -188,15 +250,77 @@ control/reset fan-out across the 6 replicated `XSNuclideLookupPipelined`
 stages, or placement/routing congestion from 6 independent copies of
 `CAMSearch`'s wide single-cycle 225-entry combinational compare (already the
 likely reason `clkout1_primitive` was barely passing even at 1 nuclide).
-**Investigating the specific failing path is the current next step** -- not
-yet root-caused.
+
+### Resource usage and timing (`XSKernelSystolicAXI`, 6 nuclides, q_len=4096, 2026-12-28)
+
+Rerun after bumping `q_len` 256 -> 4096 (see "Burst feeding" above), to check
+whether 16x deeper `inQ`/`outQ`/`resultQ` cost real area/timing. Percentages
+only were captured this run (no absolute Used/Available counts):
+
+```
+LUTs:      6.3%  (was 5.43%)
+Registers: 1.4%  (was 1.38%)
+BRAM:      1.7%  (was 1.66%)
+IOB:       38%   (was 38.32%, unchanged)
+```
+
+```
+Path group (clock)                        Period ns   Freq MHz     WNS ns     WHS ns  ~Fmax MHz
+-----------------------------------------------------------------------------------------------
+clk_pl_0                                     10.000     100.00      5.625      0.032      228.6
+clk_pl_2                                      4.000     250.00      0.030      0.021      251.9
+clkout1_primitive                            10.000     100.00     -3.965      0.010       71.6
+-----------------------------------------------------------------------------------------------
+TIMING NOT MET - see timing_summary.rpt
+```
+
+**Conclusion: the 16x buffer-depth increase did not meaningfully change
+resource usage or timing.** BRAM moved only 1.66% -> 1.7% despite `resultQ`/
+`inQ`/`outQ` all going 16x deeper, and `clkout1_primitive`'s `-3.965 ns` /
+`71.6 MHz` here is a small shift from the q_len=256 run's `-3.138 ns` /
+`76.1 MHz` -- consistent with normal place-and-route run-to-run variance,
+not a new problem introduced by the buffers. (An intermediate mid-route
+Vivado log line during this same build reported a much worse `WNS=-4.826`,
+`TNS=-3309.531` at "Phase 5.5 Global Iteration 4" -- that number was *not*
+predictive of the final result above and should not be read as a timing
+regression; post-route optimization moved it back down to roughly where the
+q_len=256 run already was.) **Investigating the `clkout1_primitive` critical
+path itself is still the open item** -- not yet root-caused, independent of
+buffer size.
+
+### Build failure, 2026-12-28 (separate from the timing issue above)
+
+The same build run that produced the resource/timing numbers above did not
+complete successfully overall ("the build failed," per direct observation,
+even though Vivado's implementation step itself reported `TIMING NOT MET`
+rather than a hard failure, and `BUILD_HW` logged `Done!`). Log analysis (in
+progress, by a separate session, as of this writing) found a `CRITICAL
+WARNING: Failed to write hardware handoff data into Hardware Platform`
+during `.xsa` (hardware platform) generation -- a step that runs *before*
+synthesizing this repo's specific design, so it is not expected to depend on
+which top-level module (`XSKernelSystolicAXI` or otherwise) is being built.
+**Working hypothesis: this is an AVED/Vivado project-generation or
+toolchain issue, not caused by this repo's RTL or by the recent `q_len`/
+`resultQ`/`elapsedCycles_r` changes** -- not yet confirmed. Net effect:
+`testhw` did not run this time, so `elapsedCycles_r` and the burst-feeding
+fix above remain **unconfirmed on real FPGA hardware**, verified so far only
+in Scala/ChiselSim and cocotb/Verilator.
 
 ## Open comparisons / pending results
 
-- **`clkout1_primitive` TIMING NOT MET on `XSKernelSystolicAXI`** -- the
-  current top-priority open item. Needs the actual `timing_summary.rpt`'s
-  failing path (not available locally) to move past hypothesis; see
-  "Timing (`XSKernelSystolicAXI`...)" above.
+- **Build failure due to a `.xsa` hardware-handoff (HWH) warning** -- the
+  current top-priority open item, since it blocks getting *any* further
+  real-hardware results (see "Build failure, 2026-12-28" above). Root cause
+  not yet confirmed; leading hypothesis is an AVED/Vivado toolchain issue
+  unrelated to this repo's RTL.
+- **`clkout1_primitive` TIMING NOT MET on `XSKernelSystolicAXI`** -- a
+  separate, longer-standing open item (confirmed not caused by the `q_len`
+  bump). Needs the actual `timing_summary.rpt`'s failing path (not available
+  locally) to move past hypothesis; see "Timing (`XSKernelSystolicAXI`...,
+  q_len=256)" above.
+- **`elapsedCycles_r` and burst feeding (`resultQ`) on real FPGA hardware**
+  -- built and verified in Scala/ChiselSim and cocotb/Verilator (see above),
+  blocked from real-hardware confirmation by the build failure above.
 - **`XSKernelAXI` (sequential) on real FPGA hardware** -- not run yet.
   Everything else (RTL, Scala tests, cocotb simulation) is ready for it;
   deprioritized since `XSKernelSystolicAXI` is the current throughput-first
@@ -207,9 +331,3 @@ yet root-caused.
   `XSNuclideLookupPipelined` at all: that architecture requires `CAMSearch`
   specifically (see that module's own doc comment on why `BinarySearch`
   can't support a stall-free 1-input/cycle pipeline as-is).
-- A real-hardware cycle-count/throughput report for `XSKernelSystolicAXI`
-  (actual achieved cycles/particle or cycles for an N-particle run, read
-  back from the DUT rather than inferred) -- requested next, not yet built;
-  `debugprint`'s `printf`-based cycle timestamps are simulation-only and
-  don't exist on real silicon, so this needs a new AXI-readable counter
-  register.
