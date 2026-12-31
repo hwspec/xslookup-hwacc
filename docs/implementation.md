@@ -318,6 +318,82 @@ expose one on its density register file either).
   (`make -f Makefile.gw xs`); `testhw` (real FPGA hardware) not run for it
   yet.
 
+### `XSNuclideLookupPipelined.scala`
+Fully-pipelined, 1-input/cycle single-nuclide lookup stage -- the
+throughput-first counterpart to `XSNuclideLookup`'s sequential FSM
+(~13 cycles/particle). Pure feed-forward datapath, no FSM, no stalls:
+accepts a new particle energy every cycle and emits a new `macro_xs`
+contribution every cycle, `totalLatency` (interpolation's 3 + MAC's 5 = 8)
+cycles later. Computes all `n_xs` reaction channels in parallel via `n_xs`
+instances of `XSChannelMAC` (replacing `XSNuclideLookup`'s single shared/
+streamed MAC, which would otherwise cap throughput at 1 particle per `n_xs`
+cycles).
+
+Requires `CAMSearch` specifically, not `BinarySearch`: this only works
+because `CAMSearch` is purely combinational (a new key produces a valid
+result the same cycle, unconditionally). `BinarySearch` is busy/FSM-based
+for the duration of a search and cannot accept a new key every cycle
+without first being redesigned into a genuinely pipelined (per-stage)
+search engine -- see `docs/design-space.md` Axis A, "pipelined
+BinarySearch".
+
+`io.accIn`/`io.out.bits` follow a "presented at T=0, delayed internally to
+meet `f` at T=3" convention (same as `density`), so a caller can feed the
+previous stage's output straight into the next stage's `accIn` with no
+extra delay of its own -- see `XSPipelineSystolic` below.
+
+### `XSPipelineSystolic.scala`
+Fully-pipelined, 1-input/cycle *multi*-nuclide XS lookup pipeline: a
+systolic chain of `n_nuclides` `XSNuclideLookupPipelined` stages, the
+throughput-first counterpart to `XSPipeline`'s sequential FSM
+(~13*n_nuclides cycles/particle). No FIFOs needed between stages -- every
+stage has the same fixed latency and nothing stalls, so a downstream
+stage's `io.in.valid` is wired directly from the upstream stage's
+`io.out.valid`; only the pass-through energy (delayed by `totalLatency` per
+hop) needs its own register chain -- the running accumulator (`accIn`/
+`accOut`) needs no extra delay, since each stage already delays it
+internally (see above). Total latency is `n_nuclides * totalLatency`
+cycles; throughput is still exactly 1 lookup/cycle for the whole material.
+Only the search engine and `XSChannelData` are replicated per nuclide --
+same "what scales with `n_nuclides`" split as `XSPipeline`, just realized
+as independent pipeline stages rather than one time-shared datapath looped
+by an FSM.
+
+### `XSKernelSystolicAXI.scala`
+AXI-Lite wrapper around `XSPipelineSystolic` -- same register-map shape as
+`XSKernelAXI` (the flattened-offset `fillDensity_w`/`fillGrid_w`/
+`fillXsData_w` decode is identical), now the project's `chiseltop`/
+`HWMODULENAME`, replacing `XSKernelAXI` there. No `useCAM` flag: this
+architecture requires `CAMSearch` (see `XSNuclideLookupPipelined` above).
+
+- `resultQ` -- a FIFO of pending `Vec(n_xs)` result vectors sitting between
+  `dut.io.out` and the word-at-a-time `outQ` drain. `XSPipelineSystolic` has
+  no backpressure (`io.out.valid` is a fixed-latency pulse independent of
+  `io.out.ready`), so without this, a result completing while a previous
+  one was still draining would be silently dropped -- safe only for one
+  particle in flight at a time. `resultQ` makes burst feeding (many
+  particles pushed back-to-back via `pushInQ_w`, then one `startFeed_w`, no
+  polling in between) safe, up to `q_len` particles buffered.
+- `elapsedCycles_r` -- a hardware-only elapsed-cycle measurement, re-armed
+  on every `startFeed_w` write and driven entirely by `dut.io.in`/
+  `dut.io.out`'s own valid/ready signals (freezes once every particle fed
+  since the arm has both been accepted and completed). Replaced an earlier,
+  wrong design (a free-running counter read before/after over AXI-Lite):
+  on real FPGA hardware that measured ~240x the cocotb/Verilator number for
+  the same test, because every AXI-Lite register access is a real host/PCIe
+  round trip on hardware but free in simulation -- it was measuring
+  host/driver latency, not the DUT. `elapsedCycles_r` is immune to that,
+  since host polling after the arm/freeze window is invisible to it.
+- `q_len` (shared depth for `inQ`/`outQ`/`resultQ`) bounds max burst size at
+  `q_len / n_xs` particles under the current "push all, poll until every
+  word is ready, then drain all" host pattern -- `outQ` is the binding
+  constraint, not `inQ`/`resultQ`. Briefly bumped 256 -> 4096 to test larger
+  bursts; broke the real-hardware build (`.xsa`/hardware-handoff generation
+  failure, mechanism not understood) for no measurable resource/timing
+  benefit, so reverted back to 256. Even a working larger buffer would only
+  raise the burst-size ceiling, not provide genuinely indefinite throughput
+  -- see "Next steps" below.
+
 ### `common/GenVerilog.scala`
 Thin wrapper around `circt.stage.ChiselStage.emitSystemVerilogFile`. The
 kernel modules' `object X extends App { GenVerilog.generate(new X(...)) }`
@@ -631,41 +707,65 @@ bit more concretely:
   (`XSKernelAXISpec`) and through real cocotb/Verilator simulation
   (`gwtests/tb_xs.py`, `make -f Makefile.gw xs`). `testhw` (real FPGA
   hardware) -- the actual PPA/feasibility goal -- not run for it yet.
-- Not started: the `minixs` reference-function refactor, FPGA bring-up for
-  `XSKernelAXI`, and the still-pending `useCAM=false` (`BinarySearch`)
-  resource/timing comparison (deferred, see `docs/results.md`'s "Open
-  comparisons").
+- Not started: the `minixs` reference-function refactor and the
+  still-pending `useCAM=false` (`BinarySearch`) resource/timing comparison
+  (deferred, see `docs/results.md`'s "Open comparisons" -- doesn't apply to
+  the systolic design below at all, which requires `CAMSearch`).
 - Building incrementally, one small/independently-testable piece at a time
   rather than all at once, each verified with `mill test`/`sbt test` before
   moving to the next.
+- Done: `XSNuclideLookupPipelined` (see "Kernel hardware modules" above) --
+  fully-pipelined single-nuclide stage, true 1-input/cycle throughput.
+  Verified via `XSNuclideLookupPipelinedSpec` (40 particles streamed
+  back-to-back, zero gaps, bit-exact).
+- Done: `XSPipelineSystolic` (see "Kernel hardware modules" above) -- chains
+  `n_nuclides` `XSNuclideLookupPipelined` stages, no FIFOs needed between
+  them. Verified via `XSPipelineSystolicSpec` (same back-to-back streaming
+  test, `n_nuclides=6`, 4-ULP tolerance per the precision note above).
+- Done: `XSKernelSystolicAXI` (see "Kernel hardware modules" above) --
+  AXI-Lite wrapper, now the project's `chiseltop`/gwscript top (replacing
+  `XSKernelAXI`, which lives on as a Scala-level test). Verified at the
+  Scala/ChiselSim level, through cocotb/Verilator simulation, and through
+  `testhw` on real FPGA hardware (functional correctness confirmed). **Does
+  not close timing** on the `clkout1_primitive` clock -- see "Next steps"
+  below, the current top priority.
+- Done: `resultQ` and `elapsedCycles_r` (see `XSKernelSystolicAXI.scala`
+  above) -- burst feeding (many particles back-to-back, not one at a time)
+  and a hardware-only throughput measurement, both verified in
+  Scala/ChiselSim and cocotb/Verilator. `q_len=4096` was tried and reverted
+  (see above); real-hardware confirmation of the actual measured values
+  (not just that the build succeeds) is still pending.
+- Not started: a way to sustain genuinely continuous (not just
+  burst-sized) particle feeding -- see "Next steps" below.
 
 ### Next steps (phased)
 
-1. **RTL + Scala/ChiselSim verification** (the design above) -- `sbt test`/
-   `mill test` only; no GarageWorks/cocotb/FPGA changes. For manual/waveform
-   checks of an individual piece before it's composed (e.g. `dataHigh`), use
-   plain Verilator/cocotb against that module's generated Verilog directly --
-   not a new per-primitive AXI wrapper/GarageWorks testbench. No AXI wrapper
-   is planned for individual modules like `BinarySearch` or `CAMSearch` in
-   isolation -- `XSNuclideLookup`/`XSPipeline` (already-composed pipelines,
-   not primitives) are where AXI wrapping starts. **Done for both.**
-2. **GarageWorks/cocotb wiring** -- **done at the full multi-nuclide scale**.
-   `Makefile.gw`/`xs.mk`/`.gwconfig`'s single-`chiseltop` setup
-   (`include $(wildcard *.mk)` means a second `*.mk` would just clobber
-   `xs.mk`'s plain variable assignments) meant the "replace vs. run side by
-   side" open question from here had to be resolved twice now: once for
-   `XSAXI` -> `XSNuclideLookupAXI`, then again for `XSNuclideLookupAXI` ->
-   `XSKernelAXI` -- both times the answer was "replace" (lowest risk, no
-   shared-infra changes; the superseded top lives on as a Scala-level test
-   only). `.gwconfig`/`xs.mk` now point at `XSKernelAXI`;
-   `gwtests/tb_xs.py` exercises it (all `n_nuclides` nuclides' grid/XS-data/
-   density loaded over MMIO) and passes through cocotb/Verilator simulation.
-3. **FPGA bring-up** (AMD Alveo V80 w/ AVED, `gwscript --fpga`) -- done for
-   `XSAXI` and `XSNuclideLookupAXI` (both superseded gwscript tops) -- see
-   "Known state" above and `docs/results.md` for resource usage/timing.
-   **Not yet done for `XSKernelAXI`** -- this is the actual remaining step for
-   the multi-nuclide PPA/FPGA-feasibility estimate that's the current goal.
+1. **RTL + Scala/ChiselSim verification**, **2. GarageWorks/cocotb wiring**,
+   and **3. FPGA bring-up** (AMD Alveo V80 w/ AVED) -- all **done**, now at
+   the fully-pipelined systolic scale (`XSKernelSystolicAXI`), not just the
+   sequential one originally sketched here. See "Progress so far" above and
+   `docs/results.md` for the details, resource usage, and timing numbers.
+4. **Fix `clkout1_primitive` timing closure -- current top priority.**
+   `XSKernelSystolicAXI` fails timing on this clock, stable and reproducible
+   across three independent FPGA builds (~76 MHz against a 100 MHz target,
+   unaffected by `q_len` or the `resultQ`/`elapsedCycles_r` additions).
+   Functional correctness is confirmed; the reported Fmax for that clock is
+   not. Leading hypotheses (neither confirmed against the actual
+   `timing_summary.rpt`, which needs a remote host to produce): control/
+   reset fan-out across the 6 replicated `XSNuclideLookupPipelined` stages,
+   or placement/routing congestion from 6 independent copies of
+   `CAMSearch`'s wide single-cycle 225-entry combinational compare.
+5. **Sustain continuous (not just burst-sized) particle feeding.** `q_len`
+   only buffers a finite burst, and simply growing it is not a reliable
+   path forward -- bumping it to 4096 broke the real-hardware build for no
+   measurable benefit, and even a working larger buffer would only raise
+   the burst-size ceiling, not provide genuinely indefinite throughput.
+   Likely direction: interleaved host-side draining (popping results as
+   they appear instead of batch push-then-drain-all) to decouple total
+   particles processed from buffer depth -- not yet designed.
 
-Explicitly out of scope throughout: stochastic interpolation, the WSE-2
-multi-PE communication/load-balancing/tiling algorithms, and parallelizing
-across nuclides or reaction channels -- all deferred to later phases.
+Explicitly out of scope throughout: stochastic interpolation, and the WSE-2
+multi-PE communication/load-balancing/tiling algorithms. (Parallelizing
+across nuclides, once deferred here, is now done -- see `XSPipelineSystolic`
+above; reaction channels are parallelized too, via `XSNuclideLookupPipelined`'s
+`n_xs` parallel `XSChannelMAC` instances.)
