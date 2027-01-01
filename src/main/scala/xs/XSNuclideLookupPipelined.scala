@@ -28,16 +28,34 @@ import common.GenVerilog
  *
  * Latency alignment (T=0 is the cycle the energy input is presented):
  * CAMSearch's pos/data/dataHigh are available combinationally the same
- * cycle (T=0). XSChannelData's rowLow/rowHigh (read at `pos`) are available
- * 1 cycle later (T=1, the SyncReadMem's own registered-read latency) and
- * are delayed 2 more cycles (RegNext chain) to meet Interpolation's `f`,
- * which is available at T=3 (its own fixed 3-cycle latency). `density` is
- * delayed to T=3 the same way. These three (f, xsLower/xsHigher, density)
+ * cycle (T=0), and are registered (`searchRegLatency = 1` cycle) before
+ * being used by anything downstream -- see "Timing fix" below for why.
+ * XSChannelData's rowLow/rowHigh (read at the now-registered `pos`, at T=1)
+ * are available 1 cycle later (T=2, the SyncReadMem's own registered-read
+ * latency) and are delayed 2 more cycles (RegNext chain) to meet
+ * Interpolation's `f`, which is available at T=1+3=4 (fed the registered
+ * search results at T=1, plus its own fixed 3-cycle latency). `density` is
+ * delayed to T=4 the same way. These three (f, xsLower/xsHigher, density)
  * are then fed to n_xs parallel XSChannelMAC instances (one per reaction
  * channel), each accumulating onto `io.accIn` (0 for a standalone single
  * nuclide; the previous nuclide's contribution when chained -- see
  * XSPipelineSystolic), whose own fixed 5-cycle latency produces the final
- * result at T=3+5=8.
+ * result at T=4+5=9.
+ *
+ * Timing fix (2026-12-31): CAMSearch's output used to feed Interpolation
+ * combinationally, same cycle, with no register in between -- real FPGA
+ * timing data (a Vivado timing_summary.rpt) showed this was the dominant
+ * cause of clkout1_primitive TIMING NOT MET on XSKernelSystolicAXI: every
+ * one of the worst violated paths was a variant of CAMSearch's 225-entry
+ * comparator+priority-encoder tree (or the energy/inQ pass-through feeding
+ * it) landing directly in Interpolation's first pipeline register in a
+ * single 10ns cycle (37-41 logic levels, 13.474ns data path delay against
+ * the 10ns budget). Registering CAMSearch's output before it's consumed
+ * splits "search" and "subtract-and-capture" into two cycles, at the cost
+ * of +1 cycle of latency per nuclide stage (`totalLatency` 8 -> 9) -- this
+ * architecture already tolerates any fixed-latency change gracefully (see
+ * docs/results.md/docs/design-space.md for the real-hardware finding; not
+ * yet re-verified on real hardware after this fix).
  *
  * No backpressure: this is a free-running pipeline (CAMSearch never stalls,
  * SyncReadMem/Interpolation/XSChannelMAC never stall), so `io.in.ready` is
@@ -76,16 +94,28 @@ class XSNuclideLookupPipelined(n_gridpoints: Int = 225, n_xs: Int = 5,
     val wdata_xsdata = Input(UInt(bw.W))
   })
 
+  val searchRegLatency = 1 // the timing-fix register between CAMSearch and its consumers
   val interpLatency = 3
   val macLatency = 5
   val xsDataReadLatency = 1
   // extra cycles needed so rowLow/rowHigh/density meet Interpolation's `f`
-  // at the same cycle (T=3), having already picked up 1 cycle of delay from
-  // XSChannelData's own registered read.
+  // at the same cycle, having already picked up 1 cycle of delay from
+  // XSChannelData's own registered read. Unaffected by searchRegLatency:
+  // both the xsdata-address path and interp's own latency shift by the
+  // same amount, so the *gap* between them (what this aligns) is unchanged.
   val alignDelay = interpLatency - xsDataReadLatency
-  val totalLatency = interpLatency + macLatency // T=0 (energy in) to T=8 (result out)
+  // T=0 (energy in) to T=searchRegLatency+interpLatency (f / `toInterp`
+  // valid) to T=totalLatency (result out).
+  val toInterpLatency = searchRegLatency + interpLatency
+  val totalLatency = toInterpLatency + macLatency
 
   io.in.ready := true.B // purely combinational/pipelined, never stalls
+
+  def delayN(x: UInt, n: Int): UInt = {
+    var cur = x
+    for (_ <- 0 until n) { cur = RegNext(cur) }
+    cur
+  }
 
   // ---- search engine: CAMSearch only (see module doc above) ----------------
   val cam = Module(new CAMSearch(n_gridpoints, expW, sigW, debugprint))
@@ -97,35 +127,38 @@ class XSNuclideLookupPipelined(n_gridpoints: Int = 225, n_xs: Int = 5,
   cam.io.camaddr := io.addr_grid
   cam.io.camWData := io.data_grid
 
+  // ---- timing fix: register CAMSearch's output before it's consumed ---------
+  // (and the energy pass-through, to stay aligned with it) -- see "Timing
+  // fix" in the module doc above for why this exists.
+  val posReg = delayN(cam.io.out.bits.pos, searchRegLatency)
+  val dataReg = delayN(cam.io.out.bits.data, searchRegLatency)
+  val dataHighReg = delayN(cam.io.out.bits.dataHigh, searchRegLatency)
+  val energyReg = delayN(io.in.bits, searchRegLatency)
+
   // ---- XS reaction-channel data ----------------------------------------------
   val xsdata = Module(new XSChannelData(n_gridpoints, n_xs, expW, sigW))
   xsdata.io.we := io.we_xsdata
   xsdata.io.waddrGridpoint := io.waddr_xsdata_gridpoint
   xsdata.io.waddrChannel := io.waddr_xsdata_channel
   xsdata.io.wdata := io.wdata_xsdata
-  xsdata.io.raddrLow := cam.io.out.bits.pos
-  xsdata.io.raddrHigh := (cam.io.out.bits.pos + 1.U)(bwpos - 1, 0)
+  xsdata.io.raddrLow := posReg
+  xsdata.io.raddrHigh := (posReg + 1.U)(bwpos - 1, 0)
 
   // ---- interpolation factor ---------------------------------------------------
   val interp = Module(new Interpolation(bw))
-  interp.io.h := cam.io.out.bits.dataHigh
-  interp.io.e := io.in.bits
-  interp.io.l := cam.io.out.bits.data
+  interp.io.h := dataHighReg
+  interp.io.e := energyReg
+  interp.io.l := dataReg
 
-  // ---- delay rowLow/rowHigh/density to land on the same cycle as f (T=3) -----
-  def delayN(x: UInt, n: Int): UInt = {
-    var cur = x
-    for (_ <- 0 until n) { cur = RegNext(cur) }
-    cur
-  }
+  // ---- delay rowLow/rowHigh/density to land on the same cycle as f -----------
   val rowLowAligned = xsdata.io.rowLow.map(x => delayN(x, alignDelay))
   val rowHighAligned = xsdata.io.rowHigh.map(x => delayN(x, alignDelay))
-  val densityAligned = delayN(io.density, interpLatency)
+  val densityAligned = delayN(io.density, toInterpLatency)
   // io.accIn follows the same "presented at T=0, delayed internally to meet
-  // f at T=3" convention as io.density, so a caller (XSPipelineSystolic)
-  // can feed the previous stage's io.out.bits straight into this stage's
-  // io.accIn with no extra delay of its own.
-  val accInAligned = (0 until n_xs).map(ch => delayN(io.accIn(ch), interpLatency))
+  // f" convention as io.density, so a caller (XSPipelineSystolic) can feed
+  // the previous stage's io.out.bits straight into this stage's io.accIn
+  // with no extra delay of its own.
+  val accInAligned = (0 until n_xs).map(ch => delayN(io.accIn(ch), toInterpLatency))
 
   // ---- n_xs parallel channel MACs (the actual throughput fix) -----------------
   val macs = Seq.tabulate(n_xs) { ch =>

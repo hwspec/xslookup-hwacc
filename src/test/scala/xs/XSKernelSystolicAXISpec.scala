@@ -113,7 +113,7 @@ class XSKernelSystolicAXISpec extends AnyFlatSpec with ChiselSim {
         // (n_nuclides * XSNuclideLookupPipelined.totalLatency cycles),
         // definitely not the thousands of cycles a naive free-running
         // before/after AXI read would show.
-        val stageLatency = 8 // XSNuclideLookupPipelined.totalLatency: interpLatency(3) + macLatency(5)
+        val stageLatency = 9 // XSNuclideLookupPipelined.totalLatency: searchRegLatency(1) + interpLatency(3) + macLatency(5)
         val expectedLatency = n_nuclides * stageLatency
         val elapsed = bfm.readVal(p.elapsedCycles_r)
         assert(elapsed >= expectedLatency && elapsed < expectedLatency * 3,
