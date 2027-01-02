@@ -45,23 +45,25 @@ instances assumed, not measured):**
    `XSPipelineSystolic`/`XSKernelSystolicAXI`.
 2. **How many instances fit in the V80's resource budget** -- now
    measurable: a full `XSKernelSystolicAXI` instance (6 nuclides) costs
-   `140,257` LUTs measured (see (E)/`docs/results.md`). `2,574,208 / 140,257
+   `139,362` LUTs measured (see (E)/`docs/results.md`). `2,574,208 / 139,362
    ~ 18` instances -- **fewer than the ~30 originally assumed**, not more.
    `18 x 300x10^6 x 1 = 5.4x10^9` lookups/sec at the aspirational 300 MHz --
    **below**, not above, the paper's measured WSE-2 full-machine figure
    (8.36x10^9 lookups/sec). FP16/FP24 (Axis C) and search-engine choice
    (Axis A) remain the concrete levers for closing this gap, now against a
    harder, real target instead of a hopeful one.
-3. **~300 MHz achievable** -- **the open `clkout1_primitive` timing problem
-   (see (E) below) makes this currently false**, not just unconfirmed: that
-   clock is only reaching ~76 MHz on real hardware, well short of 300 MHz
-   (`clk_pl_0`/`clk_pl_2` do reach 250-290 MHz, but whether `clkout1_primitive`
-   gates overall usable frequency for a real deployment isn't understood
-   yet -- same open question as the timing investigation itself). Whether
-   300 MHz is reachable at all may also depend on whether the AVED platform
-   shell allows retargeting the kernel clock to a custom frequency, or only
-   offers a fixed set of reference clocks -- worth confirming on the
-   platform side before assuming it's freely adjustable.
+3. **~300 MHz achievable** -- **the `clkout1_primitive` timing problem (see
+   (E) below) is fixed (2027-01-01)**: that clock now closes at `~108 MHz`
+   (`+0.740 ns` WNS, all timing constraints met), up from the ~76 MHz
+   failure. Still well short of the 300 MHz aspiration, but for a different,
+   simpler reason now: the current design just hasn't been tried at a
+   higher clock -- `clk_pl_0`/`clk_pl_2` already reach 236-257 MHz actual
+   Fmax, suggesting more headroom exists. Whether 300 MHz specifically is
+   reachable also depends on whether the AVED platform shell allows
+   retargeting the kernel clock to a custom frequency, or only offers a
+   fixed set of reference clocks -- worth confirming on the platform side,
+   and re-running timing analysis at a higher target frequency, before
+   assuming either way.
 
 **Important caveat on comparability**: this 5.4x10^9 figure is a *pure
 compute* throughput ceiling (and an aspirational one at that, given point 3
@@ -147,13 +149,18 @@ is part of the same built design: `XSNuclideLookupPipelined` runs all `n_xs`
 time through a shared MAC (which would otherwise cap throughput at 1
 particle per `n_xs` cycles regardless of nuclide-level pipelining).
 
-**Two open problems the "built" status above doesn't resolve:**
+**One of the two open problems below is now fixed; one remains:**
 
-1. **`clkout1_primitive` timing closure.** `XSKernelSystolicAXI` fails
-   timing on this clock on real FPGA hardware, stable across three
-   independent builds (~76 MHz against a 100 MHz target). Current top
-   priority; see `docs/results.md` for the numbers and leading hypotheses
-   (none yet confirmed against the actual failing path).
+1. **`clkout1_primitive` timing closure -- fixed (2027-01-01).**
+   `XSKernelSystolicAXI` was failing timing on this clock on real FPGA
+   hardware, stable across three independent builds (~76 MHz against a
+   100 MHz target). Root cause, confirmed directly from a real
+   `timing_summary.rpt` rather than guessed: `CAMSearch`'s 225-entry
+   comparator/priority-encoder tree fed `Interpolation`'s first pipeline
+   register combinationally, same cycle, no register in between. Fixed by
+   registering `CAMSearch`'s output before it's consumed (one extra cycle
+   of latency per nuclide stage, throughput unchanged) -- now closes at
+   `~108 MHz` with margin. See `docs/results.md` for the full numbers.
 2. **The 1-cycle *core-pipeline* throughput above isn't yet 1-cycle
    *system* throughput.** Getting a particle in and a result out through
    `XSKernelSystolicAXI`'s AXI-Lite register map still costs real overhead:

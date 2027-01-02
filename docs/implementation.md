@@ -323,11 +323,11 @@ Fully-pipelined, 1-input/cycle single-nuclide lookup stage -- the
 throughput-first counterpart to `XSNuclideLookup`'s sequential FSM
 (~13 cycles/particle). Pure feed-forward datapath, no FSM, no stalls:
 accepts a new particle energy every cycle and emits a new `macro_xs`
-contribution every cycle, `totalLatency` (interpolation's 3 + MAC's 5 = 8)
-cycles later. Computes all `n_xs` reaction channels in parallel via `n_xs`
-instances of `XSChannelMAC` (replacing `XSNuclideLookup`'s single shared/
-streamed MAC, which would otherwise cap throughput at 1 particle per `n_xs`
-cycles).
+contribution every cycle, `totalLatency` (1 + interpolation's 3 + MAC's 5 =
+9) cycles later. Computes all `n_xs` reaction channels in parallel via
+`n_xs` instances of `XSChannelMAC` (replacing `XSNuclideLookup`'s single
+shared/streamed MAC, which would otherwise cap throughput at 1 particle per
+`n_xs` cycles).
 
 Requires `CAMSearch` specifically, not `BinarySearch`: this only works
 because `CAMSearch` is purely combinational (a new key produces a valid
@@ -337,10 +337,25 @@ without first being redesigned into a genuinely pipelined (per-stage)
 search engine -- see `docs/design-space.md` Axis A, "pipelined
 BinarySearch".
 
+**Timing fix (2027-01-01)**: `CAMSearch`'s output (`pos`/`data`/`dataHigh`)
+used to feed `Interpolation` combinationally, same cycle, with no register
+in between. A real Vivado `timing_summary.rpt` (copied from the remote FPGA
+build host) showed this was the dominant cause of `clkout1_primitive`
+TIMING NOT MET on `XSKernelSystolicAXI`: every worst violated path was a
+variant of `CAMSearch`'s 225-entry comparator/priority-encoder tree landing
+directly in `Interpolation`'s first pipeline register in one 10ns cycle
+(37-41 logic levels, 13.474ns data path delay). Fixed by registering
+`CAMSearch`'s output (`searchRegLatency = 1` cycle) before it's consumed by
+`Interpolation`/`XSChannelData`, and delaying the energy pass-through by the
+same cycle to stay aligned -- `totalLatency` went from 8 to 9 as a result
+(throughput unchanged, still 1/cycle). Confirmed on real FPGA hardware:
+`clkout1_primitive` now closes with margin (`+0.740 ns`, `~108.0 MHz`). See
+`docs/results.md` for the full before/after numbers.
+
 `io.accIn`/`io.out.bits` follow a "presented at T=0, delayed internally to
-meet `f` at T=3" convention (same as `density`), so a caller can feed the
-previous stage's output straight into the next stage's `accIn` with no
-extra delay of its own -- see `XSPipelineSystolic` below.
+meet `f`" convention (same as `density`), so a caller can feed the previous
+stage's output straight into the next stage's `accIn` with no extra delay
+of its own -- see `XSPipelineSystolic` below.
 
 ### `XSPipelineSystolic.scala`
 Fully-pipelined, 1-input/cycle *multi*-nuclide XS lookup pipeline: a
@@ -726,17 +741,21 @@ bit more concretely:
   AXI-Lite wrapper, now the project's `chiseltop`/gwscript top (replacing
   `XSKernelAXI`, which lives on as a Scala-level test). Verified at the
   Scala/ChiselSim level, through cocotb/Verilator simulation, and through
-  `testhw` on real FPGA hardware (functional correctness confirmed). **Does
-  not close timing** on the `clkout1_primitive` clock -- see "Next steps"
-  below, the current top priority.
+  `testhw` on real FPGA hardware (functional correctness confirmed).
 - Done: `resultQ` and `elapsedCycles_r` (see `XSKernelSystolicAXI.scala`
   above) -- burst feeding (many particles back-to-back, not one at a time)
-  and a hardware-only throughput measurement, both verified in
-  Scala/ChiselSim and cocotb/Verilator. `q_len=4096` was tried and reverted
-  (see above); real-hardware confirmation of the actual measured values
-  (not just that the build succeeds) is still pending.
+  and a hardware-only throughput measurement. Verified in Scala/ChiselSim,
+  cocotb/Verilator, and (2027-01-01) real FPGA hardware, all three reporting
+  identical cycle counts. `q_len=4096` was tried and reverted (see
+  `docs/results.md`).
+- Done: `clkout1_primitive` timing fix (see `XSNuclideLookupPipelined.scala`
+  above) -- was the top priority, now resolved and confirmed on real FPGA
+  hardware (`+0.740 ns`, `~108.0 MHz`, all timing constraints met). Root
+  cause identified from a real Vivado `timing_summary.rpt`, not guessed: see
+  "Next steps" below and `docs/results.md` for the full story.
 - Not started: a way to sustain genuinely continuous (not just
-  burst-sized) particle feeding -- see "Next steps" below.
+  burst-sized) particle feeding -- see "Next steps" below, now the sole
+  remaining priority.
 
 ### Next steps (phased)
 
@@ -745,24 +764,29 @@ bit more concretely:
    the fully-pipelined systolic scale (`XSKernelSystolicAXI`), not just the
    sequential one originally sketched here. See "Progress so far" above and
    `docs/results.md` for the details, resource usage, and timing numbers.
-4. **Fix `clkout1_primitive` timing closure -- current top priority.**
-   `XSKernelSystolicAXI` fails timing on this clock, stable and reproducible
-   across three independent FPGA builds (~76 MHz against a 100 MHz target,
-   unaffected by `q_len` or the `resultQ`/`elapsedCycles_r` additions).
-   Functional correctness is confirmed; the reported Fmax for that clock is
-   not. Leading hypotheses (neither confirmed against the actual
-   `timing_summary.rpt`, which needs a remote host to produce): control/
-   reset fan-out across the 6 replicated `XSNuclideLookupPipelined` stages,
-   or placement/routing congestion from 6 independent copies of
-   `CAMSearch`'s wide single-cycle 225-entry combinational compare.
-5. **Sustain continuous (not just burst-sized) particle feeding.** `q_len`
-   only buffers a finite burst, and simply growing it is not a reliable
-   path forward -- bumping it to 4096 broke the real-hardware build for no
-   measurable benefit, and even a working larger buffer would only raise
-   the burst-size ceiling, not provide genuinely indefinite throughput.
-   Likely direction: interleaved host-side draining (popping results as
-   they appear instead of batch push-then-drain-all) to decouple total
-   particles processed from buffer depth -- not yet designed.
+4. **Fix `clkout1_primitive` timing closure -- done (2027-01-01).**
+   `XSKernelSystolicAXI` was failing timing on this clock, stable and
+   reproducible across three independent FPGA builds (~76 MHz against a
+   100 MHz target, unaffected by `q_len` or the `resultQ`/`elapsedCycles_r`
+   additions). Root cause, confirmed directly from a copied
+   `timing_summary.rpt` rather than guessed: every worst violated path was
+   `CAMSearch`'s 225-entry comparator/priority-encoder tree feeding
+   `Interpolation`'s first pipeline register combinationally, same cycle,
+   no register in between (37-41 logic levels, 13.474ns against the 10ns
+   budget). Fixed by registering `CAMSearch`'s output (and the energy
+   pass-through) before it's consumed, in `XSNuclideLookupPipelined` --
+   `totalLatency` went from 8 to 9 cycles/nuclide-stage (throughput
+   unchanged, still 1/cycle). Confirmed on real FPGA hardware: `+0.740 ns`,
+   `~108.0 MHz`.
+5. **Sustain continuous (not just burst-sized) particle feeding -- now the
+   sole remaining priority.** `q_len` only buffers a finite burst, and
+   simply growing it is not a reliable path forward -- bumping it to 4096
+   broke the real-hardware build for no measurable benefit, and even a
+   working larger buffer would only raise the burst-size ceiling, not
+   provide genuinely indefinite throughput. Likely direction: interleaved
+   host-side draining (popping results as they appear instead of batch
+   push-then-drain-all) to decouple total particles processed from buffer
+   depth -- not yet designed.
 
 Explicitly out of scope throughout: stochastic interpolation, and the WSE-2
 multi-PE communication/load-balancing/tiling algorithms. (Parallelizing
