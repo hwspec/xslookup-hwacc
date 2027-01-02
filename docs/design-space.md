@@ -1,19 +1,21 @@
 # xslookup-hwacc: design space
 
 A map of the design choices available for PPA optimization, assembled before
-starting an optimization loop on top of the `XSKernelAXI` baseline. For
-design rationale and what's actually been built, see
+starting an optimization loop on top of the `XSKernelSystolicAXI` baseline.
+For design rationale and what's actually been built, see
 [docs/implementation.md](implementation.md); for numbers gathered so far, see
 [docs/results.md](results.md). This file only tracks the *choices*, not
 results.
 
 ## Current baseline
 
-`XSKernelAXI` (6 nuclides, `useCAM=true`, FP32 throughout, linear
-interpolation via the table-based reciprocal estimate, fully sequential --
-one particle/one nuclide in flight at a time). See `docs/results.md` for its
-verification status and the single-nuclide (`XSNuclideLookupAXI`) FPGA
-numbers gathered so far.
+`XSKernelSystolicAXI` (6 nuclides, `CAMSearch`-only, FP32 throughout, linear
+interpolation via the table-based reciprocal estimate, fully systolic -- true
+1 lookup/cycle throughput, timing-closed on real FPGA hardware). The earlier
+sequential baseline (`XSKernelAXI`, one shared datapath time-multiplexed
+across nuclides, `useCAM` selectable) is kept as the area-efficient/
+throughput-poor comparison point for Axis E. See
+[docs/results.md](results.md) for verification status and FPGA numbers.
 
 ## Goal: target figure of merit
 
@@ -149,33 +151,22 @@ is part of the same built design: `XSNuclideLookupPipelined` runs all `n_xs`
 time through a shared MAC (which would otherwise cap throughput at 1
 particle per `n_xs` cycles regardless of nuclide-level pipelining).
 
-**One of the two open problems below is now fixed; one remains:**
-
-1. **`clkout1_primitive` timing closure -- fixed (2027-01-01).**
-   `XSKernelSystolicAXI` was failing timing on this clock on real FPGA
-   hardware, stable across three independent builds (~76 MHz against a
-   100 MHz target). Root cause, confirmed directly from a real
-   `timing_summary.rpt` rather than guessed: `CAMSearch`'s 225-entry
-   comparator/priority-encoder tree fed `Interpolation`'s first pipeline
-   register combinationally, same cycle, no register in between. Fixed by
-   registering `CAMSearch`'s output before it's consumed (one extra cycle
-   of latency per nuclide stage, throughput unchanged) -- now closes at
-   `~108 MHz` with margin. See `docs/results.md` for the full numbers.
-2. **The 1-cycle *core-pipeline* throughput above isn't yet 1-cycle
-   *system* throughput.** Getting a particle in and a result out through
-   `XSKernelSystolicAXI`'s AXI-Lite register map still costs real overhead:
-   `resultQ` (a FIFO of pending results) makes *burst* feeding safe --
-   many particles pushed back-to-back, buffered up to `q_len` particles --
-   but genuinely *indefinite* throughput is a harder, different problem.
-   Draining `n_xs` result words through one 32-bit AXI-Lite port is, on
-   average, `n_xs` cycles/particle once continuously busy -- a real
-   bandwidth limit, not fixable by deeper buffering (tried: bumping
-   `q_len` 256 -> 4096 also broke the real-hardware build, for unrelated
-   reasons not yet understood, and was reverted). Likely direction:
-   interleaved host-side draining (pop results as they appear instead of
-   waiting for a full batch) to decouple total particles processed from
-   buffer depth, rather than a wider/parallel output path -- not yet
-   designed.
+**Remaining open problem: the 1-cycle *core-pipeline* throughput above isn't
+yet 1-cycle *system* throughput.** (`clkout1_primitive` timing closure was
+the other open problem here; fixed 2027-01-01, root cause and fix in
+`docs/implementation.md`, numbers in `docs/results.md`.) Getting a particle
+in and a result out through `XSKernelSystolicAXI`'s AXI-Lite register map
+still costs real overhead: `resultQ` (a FIFO of pending results) makes
+*burst* feeding safe -- many particles pushed back-to-back, buffered up to
+`q_len` particles -- but genuinely *indefinite* throughput is a harder,
+different problem. Draining `n_xs` result words through one 32-bit AXI-Lite
+port is, on average, `n_xs` cycles/particle once continuously busy -- a real
+bandwidth limit, not fixable by deeper buffering (tried: bumping `q_len` 256
+-> 4096 also broke the real-hardware build, for unrelated reasons not yet
+understood, and was reverted). Likely direction: interleaved host-side
+draining (pop results as they appear instead of waiting for a full batch)
+to decouple total particles processed from buffer depth, rather than a
+wider/parallel output path -- not yet designed.
 
 ## F. Problem-size scaling
 
